@@ -1,24 +1,31 @@
-venv/
-runs/
-.venv/
-.env
+# Python
 __pycache__/
 *.pyc
-*.log
-logs/
+.pytest_cache/
+venv/
+.venv/
+
+# Secrets
+.env
+
+# Claude Code local data (worktrees, settings)
+.claude/
+
+# Runtime data and logs
 memory_store/
-dataset.py
-intent_dataset.csv
-train_intent.py
+logs/
+*.log
+runs/
+
+# Local experiments (root only; learning/dataset.py is real code)
+/dataset.py
+/train_intent.py
+/temp.py
+
+# Datasets and trained models
 intent_model/
-intent_dataset_3000.csv
-temp.py
 *.csv
 *.json
 *.gz
-*.log
-logs/
 *.safetensors
-asset/*.safetensors
-asset/*.onnx
-asset/gpt/
+asset/
