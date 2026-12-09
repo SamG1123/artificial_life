@@ -44,6 +44,8 @@ class ExperienceLogger:
         # Counters
         self._total_logged = 0
         self._session_logged = 0
+        # In-memory policy event counters for quick stats
+        self._policy_event_counts: dict[str, int] = {}
 
     # ── Public API ───────────────────────────────────────────────
 
@@ -131,6 +133,7 @@ class ExperienceLogger:
             "total_logged": self._total_logged,
             "session_logged": self._session_logged,
             "log_files": len(self.get_log_files()),
+            "policy_event_counts": dict(self._policy_event_counts),
         }
 
     def close(self):
@@ -180,3 +183,39 @@ class ExperienceLogger:
             compact["summary"] = state["summary"]
 
         return compact
+
+    def log_policy_event(self, event: str, details: dict | None = None):
+        """Log a policy-related event such as repair attempts or fallback usage.
+
+        Entries have type 'policy_event' and include an event name and optional details.
+        """
+        entry = {
+            "ts": time.time(),
+            "type": "policy_event",
+            "event": event,
+            "details": details or {},
+        }
+        self._write(entry)
+        # Maintain in-memory counters for fast access
+        try:
+            self._policy_event_counts[event] = self._policy_event_counts.get(event, 0) + 1
+        except Exception:
+            pass
+
+    def aggregate_policy_events(self, days: int = 7) -> dict:
+        """Aggregate policy events from the last `days` log files.
+
+        Returns a dict mapping event name → count.
+        """
+        counts: dict[str, int] = {}
+        try:
+            for entry in self.iter_entries(days=days):
+                try:
+                    if entry.get("type") == "policy_event":
+                        evt = entry.get("event")
+                        counts[evt] = counts.get(evt, 0) + 1
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return counts

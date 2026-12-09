@@ -1,4 +1,5 @@
 from groq import Groq
+from config import GROQ_FAST_MODEL
 import os
 from dotenv import load_dotenv
 import json
@@ -38,7 +39,7 @@ class Planner:
 
     def create_plan(self, goal: str):
         completion = self.client.chat.completions.create(
-            model = "llama-3.1-8b-instant",
+            model = GROQ_FAST_MODEL,
             messages=[
             {"role": "system", "content": self.SYSTEM_PROMPT},
             {"role": "user", "content": goal}

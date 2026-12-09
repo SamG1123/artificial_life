@@ -4,20 +4,31 @@ A project on developing an all rounder AI and actually trying to have its own th
 
 ## Overview
 
-This repository contains implementations of artificial life simulations, including agent-based models and evolutionary systems while also dividing and modeling each component based on how living organisms function.
+An always-on desktop AI agent for Windows, with each part modelled on how a living organism works. It watches the screen and camera, listens and speaks, controls the PC, and runs its own cycles of idling, curiosity, sleep and dreaming. Reasoning uses Groq-hosted Llama models, with a local fallback when they fail.
+
+`main.py` starts `AgentController` (`agent.py`), which builds every subsystem and hands them to `CognitiveBrain` (`brain.py`), a tick loop with five states: idle, listening, executing, conversing and sleeping.
 
 ## Features
 
-- Agent-based simulation framework
-- Environmental interaction systems
-- Evolutionary algorithms
-- Data visualization tools
+| Area | Folder | What it does |
+|---|---|---|
+| Senses | `image_processing.py`, `voice_recognition.py`, `tts.py` | YOLO object detection, speech-to-text, Kokoro text-to-speech |
+| Perception | `perception/` | Screen, camera, audio, system sensors, user idle monitor |
+| World state | `world_state.py` | One shared model of what is happening now |
+| Memory | `memory/` | Short-term, episodic, semantic, vector and knowledge-graph memory, with compression |
+| Emotion | `emotion/` | Personality, mood and emotion that shape behaviour |
+| Reasoning | `reasoning/` | Planner, LLM action policies, scheduler |
+| Safety | `decision/` | Rates every action and allows it, asks first, or blocks it |
+| Action | `automation/`, `action/` | Browser (Selenium), desktop (pyautogui), app, camera and Office control |
+| Learning | `learning/` | Experience logging, datasets, training, skill graph, rewards, sleep-time training |
+| Cognition | `cognition/`, `curiosity/` | Attention, dreaming, dialogue tracking, notifications, preferences, self-set goals |
 
 ## Getting Started
 
 ### Prerequisites
-- Python 3.8+
-- Required dependencies listed in `requirements.txt`
+- Windows (desktop control, idle monitor and Office control are Windows-only)
+- Python 3.10+
+- A Groq API key in `.env` as `GROQ_API_KEY`
 
 ### Installation
 
@@ -26,6 +37,40 @@ git clone <repository-url>
 cd artificial_life
 pip install -r requirements.txt
 ```
+
+## Automation Agent (run tasks)
+
+`run_task.py` gives the agent a task in plain language and it does it with tools, step by step, then reports the result:
+
+```bash
+python run_task.py "find the 5 largest files in my Downloads folder"
+python run_task.py "write a markdown report of this PC's hostname, Windows version and free disk space to report.md"
+python run_task.py "open Notepad and type a shopping list: eggs, milk, bread"
+python run_task.py "use the browser: go to duckduckgo.com, search for pywinauto and tell me the first result"
+python run_task.py            # interactive: type one task after another
+```
+
+What it can use (`automation/tools.py`):
+
+| Kind | Tools |
+|---|---|
+| System | `run_shell` (PowerShell), `open_app`, `open_url`, clipboard, `wait` |
+| Files | `list_dir`, `read_file`, `write_file` |
+| Web | `web_search`, `fetch_url` (fast, no browser) |
+| Browser | `browser_open/search/read/click/type/press/scroll/back` (controls a real Chrome) |
+| Desktop | `list_windows`, `focus_window`, `window_controls` + `click_control` (Windows UI Automation), `type_text`, `press_keys`, `click`, `screen_read` + `click_text` (OCR), `look_at_screen` (vision model) |
+
+Safety (every action is checked before it runs):
+
+- **Runs immediately:** read-only shell commands (`Get-ChildItem`, `git status`, `Get-PSDrive C | Select-Object ...`), reading files, creating new files, web lookups, GUI actions.
+- **Asks you first:** any other shell command, overwriting or appending to an existing file. `--yes` approves these automatically.
+- **Always blocked:** destructive commands (`rm -rf`, `Remove-Item -Recurse`, `format C:`, `shutdown`, `Stop-Process`...) and dangerous hotkeys (`Win+L`, `Alt+F4`).
+- Typing and key presses must name their target window; the agent refuses to type if it can't bring that window to the front.
+- Every tool call and its result is logged to `logs/task_agent.log`.
+
+The full agent (`main.py`, `text_mode.py`) uses the same TaskAgent for requests like "do X on my computer"; it speaks the answer and asks permission out loud (reply yes/no). Set `AGENT_EXECUTOR=legacy` to use the old screen-clicking executor instead.
+
+**Groq free tier:** long tasks can hit the per-minute token limit. The agent then switches to `GROQ_FAST_MODEL` (separate quota) for the rest of the task, which is quicker but less careful.
 
 ### Usage
 
@@ -39,9 +84,35 @@ Text-only test mode (no voice input):
 python text_mode.py
 ```
 
+Desktop chat window:
+
+```bash
+python gui.py
+```
+
+### Choosing models
+
+Model names live in `config.py`. Override them without editing code:
+
+```powershell
+$env:GROQ_TEXT_MODEL = "openai/gpt-oss-120b"
+$env:GROQ_FAST_MODEL = "openai/gpt-oss-20b"
+$env:GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+$env:GROQ_AGENT_MODEL = "openai/gpt-oss-120b"   # drives run_task.py
+```
+
+### Running tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+Unit tests replace pyautogui with a no-op stub (see `tests/conftest.py`), so they never move your mouse. The Office integration test runs only on Windows with `RUN_INTEGRATION=1`.
+
 ## Avatar Runtime (Desktop Overlay + VTube Studio Bridge)
 
-The agent now includes an avatar runtime that starts automatically with `main.py`.
+The avatar runtime lives in `avatar/`. **It is currently disconnected** in `agent.py` (`self.avatar = None`) to avoid interference, so the steps below apply once it is re-enabled.
 
 - Desktop overlay: transparent, always-on-top, optional click-through.
 - VTube Studio bridge: WebSocket sender for expression/parameter updates.

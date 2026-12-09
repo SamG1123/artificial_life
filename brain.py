@@ -25,6 +25,7 @@ wait for commands — it observes, thinks, and decides what to do.
 """
 
 import os
+from config import GROQ_FAST_MODEL, GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 import json
 import time
 import base64
@@ -385,6 +386,12 @@ class CognitiveBrain:
         try:
             self.executor.execute_goal(goal)
             success = self.executor.goal_completed
+
+            # TaskAgent returns an answer (facts found, files written, why it failed).
+            answer = getattr(self.executor, "last_answer", "")
+            if answer:
+                self.memory.add_event("action_result", f"Answer: {answer[:500]}")
+                self._say(answer)
             steps = len(self.executor.action_history)
             reward = self._apply_reward_signal(goal, success, self.executor.action_history)
             if success:
@@ -606,7 +613,7 @@ Rules:
 
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -678,6 +685,12 @@ Rules:
         try:
             self.executor.execute_goal(goal)
             success = self.executor.goal_completed
+
+            # TaskAgent returns an answer (facts found, files written, why it failed).
+            answer = getattr(self.executor, "last_answer", "")
+            if answer:
+                self.memory.add_event("action_result", f"Answer: {answer[:500]}")
+                self._say(answer)
 
             if success:
                 outcome = "completed successfully"
@@ -778,7 +791,7 @@ Output a JSON object:
 Output ONLY valid JSON."""
 
             resp = self.groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -1023,7 +1036,7 @@ Output ONLY valid JSON."""
             try:
                 mood_label = self.mood if self.behavior else "calm"
                 resp = self.groq.chat.completions.create(
-                    model="llama-3.1-8b-instant",
+                    model=GROQ_FAST_MODEL,
                     messages=[{
                         "role": "user",
                         "content": (
@@ -1172,7 +1185,7 @@ Rules:
 
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -1263,7 +1276,7 @@ Rules:
         """Generate a natural announcement for a self-initiated goal."""
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[{
                     "role": "user",
                     "content": (
@@ -1319,7 +1332,7 @@ Rules:
             # Ask vision model to describe what it sees (brief)
             try:
                 resp = self.groq.chat.completions.create(
-                    model="meta-llama/llama-4-scout-17b-16e-instruct",
+                    model=GROQ_VISION_MODEL,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -1471,6 +1484,28 @@ Rules:
                 self.tts_queue.put(item)
         except Exception:
             pass
+
+    def ask_confirmation(self, reason: str, timeout: float = 60.0) -> bool:
+        """Ask the user to approve a risky action; wait for a yes/no reply.
+
+        Called from inside goal execution (the brain thread), so the user's
+        reply is still sitting on the goal queue and is consumed here.
+        """
+        self._say(f"I need your permission to {reason}. Say yes or no.")
+        print(f"\n[permission] {reason} -- reply yes or no", flush=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                reply = str(self.goal_queue.get(timeout=1.0)).strip().lower()
+            except Empty:
+                continue
+            approved = reply.split()[0].strip(".,!") in {"yes", "y", "yeah", "yep", "sure", "ok", "okay", "approve"} \
+                if reply else False
+            self.memory.add_event("user_speech", reply)
+            self._say("Okay, doing it." if approved else "Okay, I won't.")
+            return approved
+        self._say("No answer, so I skipped that step.")
+        return False
 
     def receive_user_message(self, text: str):
         """Called externally when user speaks — queues it for processing."""

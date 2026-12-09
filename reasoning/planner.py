@@ -37,6 +37,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from config import GROQ_FAST_MODEL
 from typing import Any
 
 from groq import Groq
@@ -573,14 +574,16 @@ Given a goal, decompose it into a minimal ordered list of concrete steps.
 
 Each step must be one of these actions:
   open_app, open_browser, navigate, search, click, type, press_key,
-  scroll, hotkey, download, run_command, draw_plan,
-  mouse_click_xy, mouse_drag, move_file, create_folder, delete_file, wait, done
+    scroll, hotkey, download, run_command, draw_plan,
+    mouse_click_xy, mouse_drag, move_file, create_folder, delete_file, wait, done
 
 Output ONLY a JSON array of step objects.  No markdown, no explanation.
 Each step: {"action": "...", "target": "description / argument"}
 
 Rules:
 - Use open_browser if the goal requires the internet.
+- Use open_app for launching desktop applications. Do not use run_command
+    to launch Office apps or other GUI programs.
 - End every plan with {"action": "done", "target": ""}.
 - Keep it minimal — fewest steps possible.
 - For file operations, use run_command with Windows commands.
@@ -607,8 +610,9 @@ each of which may contain further sub-goals or leaf-level actions.
 
 Leaf actions must be one of:
   open_app, open_browser, navigate, search, click, type, press_key,
-  scroll, hotkey, download, run_command, draw_plan,
-  mouse_click_xy, mouse_drag, move_file, create_folder, delete_file, wait, done
+    scroll, hotkey, download, run_command, draw_plan,
+    mouse_click_xy, mouse_drag, move_file, create_folder, delete_file,
+    wait, done
 
 Output ONLY a JSON object with this schema.  No markdown, no explanation.
 
@@ -659,7 +663,7 @@ Keep it minimal. Try a DIFFERENT approach than what failed.
 class Planner:
     """Decomposes a goal string into a Plan object."""
 
-    def __init__(self, model: str = "llama-3.1-8b-instant",
+    def __init__(self, model: str = GROQ_FAST_MODEL,
                  store_dir: str = "memory_store"):
         self._client = Groq(api_key=os.getenv("GROQ_API_KEY"))
         self._model = model

@@ -109,8 +109,19 @@ class ReasoningEngine:
     def __init__(self, policy: BasePolicy | None = None,
                  planner: Planner | None = None,
                  behavior: Any = None,
-                 store_dir: str = "memory_store"):
-        self.policy: BasePolicy = policy or LLMPolicy()
+                 store_dir: str = "memory_store",
+                 experience_logger = None):
+        # If no policy provided, create LLMPolicy and inject experience logger
+        if policy is None:
+            self.policy: BasePolicy = LLMPolicy(experience_logger=experience_logger)
+        else:
+            self.policy: BasePolicy = policy
+            # If caller provided an experience logger and policy can accept it, attach
+            try:
+                if experience_logger is not None and not hasattr(self.policy, 'exp_logger'):
+                    setattr(self.policy, 'exp_logger', experience_logger)
+            except Exception:
+                pass
         self.planner: Planner = planner or Planner(store_dir=store_dir)
         self.behavior = behavior
 

@@ -111,7 +111,22 @@ class BrowserController(BaseController):
             self.driver = None
             raise
         self._dismiss_profile_picker()
+        self.bring_to_front()
         print("[Browser] Attached to Chrome (real profile, anti-captcha).")
+
+    def bring_to_front(self) -> None:
+        """Un-minimize the controlled window and focus its tab (hidden pages drop key events)."""
+        try:
+            win = self.driver.execute_cdp_cmd("Browser.getWindowForTarget", {})
+            state = win.get("bounds", {}).get("windowState")
+            if state == "minimized":
+                self.driver.execute_cdp_cmd("Browser.setWindowBounds",
+                                            {"windowId": win["windowId"], "bounds": {"windowState": "normal"}})
+                self.driver.execute_cdp_cmd("Browser.setWindowBounds",
+                                            {"windowId": win["windowId"], "bounds": {"windowState": "maximized"}})
+            self.driver.execute_cdp_cmd("Page.bringToFront", {})
+        except Exception as e:
+            print(f"[Browser] bring_to_front failed: {e}")
 
     def _launch_debug_chrome(self, user_data_dir: str) -> None:
         chrome_path = _find_chrome_path()
@@ -125,6 +140,10 @@ class BrowserController(BaseController):
             "--no-first-run",
             "--no-default-browser-check",
             "--start-maximized",
+            # Keep pages "visible" when the window is covered, so typing still works.
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
         ]
         subprocess.Popen(
             cmd,
@@ -236,6 +255,7 @@ class BrowserController(BaseController):
         js = """
         const elements = [];
         const seen = new Set();
+        document.querySelectorAll('[data-agent-id]').forEach(e => e.removeAttribute('data-agent-id'));
         const selectors = [
             'a[href]', 'button', 'input', 'textarea', 'select',
             '[role="button"]', '[role="link"]', '[onclick]',
@@ -246,18 +266,24 @@ class BrowserController(BaseController):
                 if (seen.has(el)) continue;
                 seen.add(el);
                 const rect = el.getBoundingClientRect();
-                if (rect.width === 0 || rect.height === 0) continue;
+                if (rect.width < 8 || rect.height < 8) continue;
                 if (rect.top > window.innerHeight + 100) continue;
-                const text = (el.innerText || el.value || el.getAttribute('aria-label')
-                              || el.getAttribute('title') || el.alt || '').trim().slice(0, 120);
-                if (!text) continue;
                 let tag = el.tagName.toLowerCase();
+                const isField = (tag === 'input' || tag === 'textarea' || tag === 'select');
+                if (tag === 'input' && ['hidden'].includes(el.type)) continue;
+                let text = (el.innerText || el.value || el.getAttribute('aria-label')
+                              || el.getAttribute('title') || el.placeholder || el.alt || '').trim().slice(0, 120);
+                // Empty search boxes etc. have no text, but are exactly what we need to find.
+                if (!text && isField) text = '(' + (el.name || el.type || tag) + ' field)';
+                if (!text) continue;
                 let type = 'link';
                 if (tag === 'button' || el.getAttribute('role') === 'button') type = 'button';
                 else if (tag === 'input' || tag === 'textarea') type = 'input';
                 else if (tag === 'select') type = 'select';
                 else if (['h1','h2','h3'].includes(tag)) type = 'heading';
                 const href = el.getAttribute('href') || '';
+                // Stable handle so tools can find this exact element again.
+                el.setAttribute('data-agent-id', String(elements.length));
                 elements.push({
                     tag, type, text, href,
                     center_x: Math.round(rect.x + rect.width / 2),

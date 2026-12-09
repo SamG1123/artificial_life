@@ -1,13 +1,41 @@
-opencv-python
+# Core
+groq
+python-dotenv
 numpy
+requests
+
+# Vision / screen
+opencv-python
 pillow
 ultralytics
-beautifulsoup4
-requests
+torch
+transformers
+easyocr
+
+# Desktop + browser automation
+pyautogui
+pygetwindow
+pywinauto; sys_platform == "win32"
+pyperclip
 selenium
+beautifulsoup4
 googlesearch-python
-groq
-kokoro-onnx
+pywin32; sys_platform == "win32"
+
+# Speech + language
+SpeechRecognition
+pyttsx3
 sounddevice
+kokoro-onnx
+huggingface_hub
+nltk
+spacy
+textblob
+
+# Memory + learning
 sentence-transformers
+datasets
+
+# Avatar (VTube Studio bridge) + health monitor
 websocket-client
+psutil

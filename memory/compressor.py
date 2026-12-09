@@ -23,6 +23,7 @@ Usage:
 """
 
 import os
+from config import GROQ_FAST_MODEL
 import json
 import time
 from threading import Lock
@@ -113,7 +114,7 @@ Output ONLY the compressed summary, nothing else."""
 
         try:
             resp = self._groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=150, temperature=0.3,
             )
@@ -162,7 +163,7 @@ Rules:
 
         try:
             resp = self._groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -248,7 +249,7 @@ Rules:
 
         try:
             resp = self._groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},

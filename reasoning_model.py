@@ -1,4 +1,5 @@
 from groq import Groq
+from config import GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 from dotenv import load_dotenv
 import os
 import json
@@ -79,7 +80,7 @@ VISIBLE ELEMENTS:
         user_message = user_context if user_context else "What is the next action?"
 
         response = self.groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_TEXT_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message}
@@ -101,7 +102,7 @@ VISIBLE ELEMENTS:
 
     # ── Vision-based reasoning (desktop mode) ────────────────────────
 
-    VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+    VISION_MODEL = GROQ_VISION_MODEL
 
     def _build_desktop_vision_prompt(self, goal: str, elements: list,
                                       screen_resolution: tuple) -> str:

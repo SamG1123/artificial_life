@@ -11,10 +11,12 @@ from .app_control import AppController
 from .system_control import SystemController
 from .camera_control import CameraController
 from .base import BaseController
+from .office_control import OfficeController
 
 __all__ = [
     "BaseController",
     "AppController",
     "SystemController",
     "CameraController",
+    "OfficeController",
 ]
