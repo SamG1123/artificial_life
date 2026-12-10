@@ -26,6 +26,7 @@ optionally share with the user.
 """
 
 import os
+from config import GROQ_TEXT_MODEL
 import json
 import time
 import random
@@ -336,7 +337,7 @@ Rules:
 
         try:
             resp = self._groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},

@@ -18,6 +18,7 @@ ReasoningEngine can swap them transparently.
 from __future__ import annotations
 
 import json
+from config import GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 import os
 import time
 from abc import ABC, abstractmethod
@@ -26,6 +27,7 @@ from typing import Any
 from groq import Groq
 from dotenv import load_dotenv
 from local_fallback import LocalFallbackModel
+from action.action_validator import validate_action
 
 load_dotenv()
 
@@ -83,12 +85,14 @@ class LLMPolicy(BasePolicy):
     ``ReasoningModel`` prompts while adding plan + emotion awareness.
     """
 
-    TEXT_MODEL = "llama-3.3-70b-versatile"
-    VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+    TEXT_MODEL = GROQ_TEXT_MODEL
+    VISION_MODEL = GROQ_VISION_MODEL
 
-    def __init__(self):
+    def __init__(self, experience_logger=None):
         self.groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
         self.local_fallback = LocalFallbackModel()
+        # Optional ExperienceLogger to record policy repair/fallback telemetry
+        self.exp_logger = experience_logger
 
         # OS context (same as old ReasoningModel)
         self._os_info = f"Windows ({os.name})" if os.name == "nt" else os.name
@@ -100,6 +104,11 @@ class LLMPolicy(BasePolicy):
         self.PROMPT_CHAR_LIMIT = int(os.getenv("PROMPT_CHAR_LIMIT", "12000"))
         self.MAX_ELEMENTS_IN_PROMPT = int(os.getenv("MAX_ELEMENTS_IN_PROMPT", "30"))
         self.MAX_ELEMENT_TEXT = int(os.getenv("MAX_ELEMENT_TEXT", "60"))
+        # Repair attempts for malformed JSON responses
+        self.REPAIR_RETRIES = int(os.getenv("REPAIR_RETRIES", "2"))
+        self._repair_attempts_total = 0
+        import logging
+        self._logger = logging.getLogger("LLMPolicy")
 
     # ── Public interface ─────────────────────────────────────────
 
@@ -144,15 +153,48 @@ class LLMPolicy(BasePolicy):
                 max_tokens=300,
                 temperature=0.2,
             )
-            return self._parse(resp.choices[0].message.content)
+            raw = resp.choices[0].message.content
+            action = self._parse(raw)
+
+            # Validate and attempt repair if needed
+            ok, errors = validate_action(action)
+            if not ok:
+                self._logger.warning("Invalid action from LLM: %s; errors=%s", action, errors)
+                # Record a policy event for the invalid action
+                try:
+                    if self.exp_logger is not None:
+                        self.exp_logger.log_policy_event("invalid_action", {"raw": str(raw)[:100], "errors": errors})
+                except Exception:
+                    pass
+                repaired = self._repair_invalid_action(raw, system_prompt, user_message, vision=False)
+                if repaired is not None:
+                    return repaired
+                # fallback to deterministic local policy
+                self._logger.info("Falling back to LocalFallbackModel after failed repairs")
+                # record fallback event
+                try:
+                    if self.exp_logger is not None:
+                        self.exp_logger.log_policy_event("fallback_to_local", {"reason": "repair_failed"})
+                except Exception:
+                    pass
+                return self.local_fallback.select_action(
+                    goal,
+                    elements,
+                    user_context,
+                    screenshot_b64=None,
+                    screen_resolution=(1920, 1080),
+                    plan_context=plan_context,
+                    emotional_context=emotional_context,
+                )
+            return action
         except Exception as e:
             print(f"[LLMPolicy] Text query failed: {e}")
             return self.local_fallback.select_action(
                 goal,
                 elements,
-                history_context,
-                screenshot_b64=screenshot_b64,
-                screen_resolution=screen_resolution,
+                user_context,
+                screenshot_b64=None,
+                screen_resolution=(1920, 1080),
                 plan_context=plan_context,
                 emotional_context=emotional_context,
             )
@@ -186,7 +228,36 @@ class LLMPolicy(BasePolicy):
                 max_tokens=400,
                 temperature=0.2,
             )
-            return self._parse(resp.choices[0].message.content)
+            raw = resp.choices[0].message.content
+            action = self._parse(raw)
+
+            ok, errors = validate_action(action)
+            if not ok:
+                self._logger.warning("Invalid action from LLM (vision): %s; errors=%s", action, errors)
+                try:
+                    if self.exp_logger is not None:
+                        self.exp_logger.log_policy_event("invalid_action_vision", {"raw": str(raw)[:100], "errors": errors})
+                except Exception:
+                    pass
+                repaired = self._repair_invalid_action(raw, system_prompt, user_content, vision=True, screenshot_b64=screenshot_b64)
+                if repaired is not None:
+                    return repaired
+                self._logger.info("Falling back to LocalFallbackModel after failed repairs (vision)")
+                try:
+                    if self.exp_logger is not None:
+                        self.exp_logger.log_policy_event("fallback_to_local", {"reason": "repair_failed_vision"})
+                except Exception:
+                    pass
+                return self.local_fallback.select_action(
+                    goal,
+                    elements,
+                    user_context,
+                    screenshot_b64=screenshot_b64,
+                    screen_resolution=screen_resolution,
+                    plan_context=plan_context,
+                    emotional_context=emotional_context,
+                )
+            return action
         except Exception as e:
             print(f"[LLMPolicy] Vision query failed: {e}, falling back to text")
             fallback = self.local_fallback.select_action(
@@ -199,6 +270,66 @@ class LLMPolicy(BasePolicy):
                 emotional_context=emotional_context,
             )
             return fallback
+
+    def _repair_invalid_action(self, raw_output, system_prompt, user_content, *, vision: bool = False, screenshot_b64: str | None = None) -> dict | None:
+        """Ask the LLM to repair a malformed JSON action. Returns repaired dict or None."""
+        # Configurable repair attempts
+        retries = max(1, self.REPAIR_RETRIES)
+        for attempt in range(retries):
+            # emit attempt event
+            try:
+                if self.exp_logger is not None:
+                    self.exp_logger.log_policy_event("repair_attempt", {"attempt": attempt + 1, "raw_sample": str(raw_output)[:200]})
+            except Exception:
+                pass
+            try:
+                repair_msg = (
+                    "The previous response contained invalid JSON for the required action schema. "
+                    "Please output ONLY a single valid JSON object that matches the allowed action schema. "
+                    "Fields must include 'action' and any required fields for that action. "
+                    "Do NOT include extraneous commentary. Here is the previous response:\n\n" + str(raw_output)
+                )
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": repair_msg},
+                ]
+                if vision and screenshot_b64:
+                    messages.append({"role": "user", "content": {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{screenshot_b64}"}}})
+
+                resp = self.groq_client.chat.completions.create(
+                    model=self.TEXT_MODEL if not vision else self.VISION_MODEL,
+                    messages=messages,
+                    max_tokens=300,
+                    temperature=0.0,
+                )
+                repaired_raw = resp.choices[0].message.content
+                repaired = self._parse(repaired_raw)
+                ok, errors = validate_action(repaired)
+                if ok:
+                    self._repair_attempts_total += (attempt + 1)
+                    self._logger.info("Repair successful on attempt %d", attempt + 1)
+                    try:
+                        if self.exp_logger is not None:
+                            self.exp_logger.log_policy_event("repair_success", {"attempt": attempt + 1})
+                    except Exception:
+                        pass
+                    return repaired
+                raw_output = repaired_raw
+            except Exception as e:
+                self._logger.warning("Repair attempt %d failed: %s", attempt + 1, e)
+                # small backoff before retrying
+                try:
+                    time.sleep(0.2 * (attempt + 1))
+                except Exception:
+                    pass
+                continue
+        # If all repair attempts fail, return None so caller can fallback
+        try:
+            if self.exp_logger is not None:
+                self.exp_logger.log_policy_event("repair_failed", {"attempts": retries})
+        except Exception:
+            pass
+        return None
 
     # ── Prompt builders ──────────────────────────────────────────
 
@@ -300,7 +431,15 @@ RULES:
 - Home: {self._home_dir}. Desktop: {self._desktop_dir}. User: {self._username}.
 - For run_command use Windows shell: mkdir, copy, move, del, ren, dir, etc.
 - If the goal needs internet and no browser is open, first open_browser.
+- If you use open_browser, search only the topic or entity terms, not the full instruction.
+    For example, "write a report on AGI and save it in downloads" should search for "AGI".
 - For drawing: open_app "mspaint" then draw_plan with the subject.
+- For app tasks, infer the best app from the goal and surrounding context.
+    Examples: presentations -> PowerPoint, documents -> Word, spreadsheets -> Excel,
+    notes/text -> Notepad, browsing/searching/video -> browser, drawing -> Paint.
+    Use the current screen text/title/url first, and only fall back to the goal
+    if the screen does not clearly indicate the right app.
+    Do not ask the user which app to use unless the goal is genuinely ambiguous.
 - For system ops (shutdown, volume, folders, files), use run_command.
 - Only click "button", "link", "input", or "heading" elements. NEVER "text".
 - For file downloads (.pdf, .zip, .doc), prefer "download" over "click".

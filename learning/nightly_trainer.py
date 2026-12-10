@@ -19,6 +19,7 @@ old entries.
 """
 
 import os
+from config import GROQ_FAST_MODEL
 import json
 import time
 from threading import Lock
@@ -212,7 +213,7 @@ Rules:
 
         try:
             resp = self._groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON array."},
                     {"role": "user", "content": prompt},

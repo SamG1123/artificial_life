@@ -25,6 +25,7 @@ wait for commands — it observes, thinks, and decides what to do.
 """
 
 import os
+from config import GROQ_FAST_MODEL, GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 import json
 import time
 import base64
@@ -255,6 +256,7 @@ class CognitiveBrain:
                         f"Compressed memories → {result['insights_stored']} insights stored")
             except Exception as e:
                 log.warning("Memory compression failed: %s", e)
+            self._consolidate_associative()
 
         if self.self_improver and self._ticks_since_improvement >= self.IMPROVEMENT_INTERVAL:
             self._ticks_since_improvement = 0
@@ -385,6 +387,12 @@ class CognitiveBrain:
         try:
             self.executor.execute_goal(goal)
             success = self.executor.goal_completed
+
+            # TaskAgent returns an answer (facts found, files written, why it failed).
+            answer = getattr(self.executor, "last_answer", "")
+            if answer:
+                self.memory.add_event("action_result", f"Answer: {answer[:500]}")
+                self._say(answer)
             steps = len(self.executor.action_history)
             reward = self._apply_reward_signal(goal, success, self.executor.action_history)
             if success:
@@ -515,6 +523,16 @@ class CognitiveBrain:
         if self.dialogue and response:
             self.dialogue.ingest_assistant(response)
 
+        # Keep the exchange as one associative memory.
+        if hasattr(self.memory, "remember"):
+            exchange = f"User: {user_input}"
+            if response:
+                exchange += f"\nMe: {response}"
+            if goal and action_type != "chat":
+                exchange += f"\nTask: {goal}"
+            self.memory.remember(exchange, kind="conversation", importance=0.5,
+                                 context=self._memory_context())
+
     def _think_about_input(self, user_input: str) -> dict:
         """Use LLM to decide how to handle user input."""
         # Use world state context if available, otherwise build manually
@@ -555,6 +573,12 @@ class CognitiveBrain:
         if self.dialogue:
             dialogue_context = self.dialogue.get_context_summary(3)
 
+        # Memories this input reminds us of (associative recall)
+        recall_context = ""
+        if hasattr(self.memory, "recall_context"):
+            recall_context = self.memory.recall_context(
+                user_input, limit=4, context=self._memory_context())
+
         prompt = f"""{PERSONA}
 
 CURRENT STATE:
@@ -572,6 +596,8 @@ WORLD CONTEXT:
 {f"PREFERENCES:{chr(10)}{preference_context}" if preference_context else ""}
 
 {f"DIALOGUE STATE:{chr(10)}{dialogue_context}" if dialogue_context else ""}
+
+{f"THIS REMINDS YOU OF (associative memory, p = how likely it is the relevant memory):{chr(10)}{recall_context}" if recall_context else ""}
 
 RECENT CONVERSATION:
 {conversation_history if conversation_history else "(no prior conversation)"}
@@ -606,7 +632,7 @@ Rules:
 
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -670,6 +696,12 @@ Rules:
             if project_ctx:
                 world_ctx = f"{world_ctx}\n\n{project_ctx}"
 
+            # Past experiences related to this goal (associative recall)
+            if hasattr(self.memory, "recall_context"):
+                related = self.memory.recall_context(goal, limit=3)
+                if related:
+                    world_ctx = f"{world_ctx}\n\nRELATED PAST EXPERIENCE:\n{related}"
+
             plan = self.reasoning.set_goal(goal, world_ctx)
             self.memory.add_event("thought",
                 f"Plan ({len(plan.steps)} steps): "
@@ -678,6 +710,12 @@ Rules:
         try:
             self.executor.execute_goal(goal)
             success = self.executor.goal_completed
+
+            # TaskAgent returns an answer (facts found, files written, why it failed).
+            answer = getattr(self.executor, "last_answer", "")
+            if answer:
+                self.memory.add_event("action_result", f"Answer: {answer[:500]}")
+                self._say(answer)
 
             if success:
                 outcome = "completed successfully"
@@ -778,7 +816,7 @@ Output a JSON object:
 Output ONLY valid JSON."""
 
             resp = self.groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -933,9 +971,31 @@ Output ONLY valid JSON."""
 
     # ── Dreaming ─────────────────────────────────────────────────────
 
+    def _memory_context(self) -> dict | None:
+        """Current emotion as a memory cue (for mood-congruent store/recall)."""
+        if not self.behavior:
+            return None
+        try:
+            dominant = self.behavior.emotion.dominant()
+            return {"emotion": dominant} if dominant else None
+        except Exception:
+            return None
+
+    def _consolidate_associative(self) -> None:
+        if not hasattr(self.memory, "consolidate_associative"):
+            return
+        try:
+            stats = self.memory.consolidate_associative()
+            if stats and (stats.get("merged") or stats.get("forgotten")):
+                log.info("Associative memory consolidated: %s", stats)
+        except Exception as e:
+            log.warning("Associative consolidation failed: %s", e)
+
     def _dream_cycle(self):
         """Run a dream cycle during sleep."""
         log.debug("Dreaming...")
+        # Sleep is when memories are consolidated.
+        self._consolidate_associative()
 
         if self.behavior:
             self.behavior.emotion.react("interesting_observation", "dreaming")
@@ -1023,7 +1083,7 @@ Output ONLY valid JSON."""
             try:
                 mood_label = self.mood if self.behavior else "calm"
                 resp = self.groq.chat.completions.create(
-                    model="llama-3.1-8b-instant",
+                    model=GROQ_FAST_MODEL,
                     messages=[{
                         "role": "user",
                         "content": (
@@ -1172,7 +1232,7 @@ Rules:
 
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON."},
                     {"role": "user", "content": prompt},
@@ -1263,7 +1323,7 @@ Rules:
         """Generate a natural announcement for a self-initiated goal."""
         try:
             resp = self.groq.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=GROQ_FAST_MODEL,
                 messages=[{
                     "role": "user",
                     "content": (
@@ -1319,7 +1379,7 @@ Rules:
             # Ask vision model to describe what it sees (brief)
             try:
                 resp = self.groq.chat.completions.create(
-                    model="meta-llama/llama-4-scout-17b-16e-instruct",
+                    model=GROQ_VISION_MODEL,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -1471,6 +1531,28 @@ Rules:
                 self.tts_queue.put(item)
         except Exception:
             pass
+
+    def ask_confirmation(self, reason: str, timeout: float = 60.0) -> bool:
+        """Ask the user to approve a risky action; wait for a yes/no reply.
+
+        Called from inside goal execution (the brain thread), so the user's
+        reply is still sitting on the goal queue and is consumed here.
+        """
+        self._say(f"I need your permission to {reason}. Say yes or no.")
+        print(f"\n[permission] {reason} -- reply yes or no", flush=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                reply = str(self.goal_queue.get(timeout=1.0)).strip().lower()
+            except Empty:
+                continue
+            approved = reply.split()[0].strip(".,!") in {"yes", "y", "yeah", "yep", "sure", "ok", "okay", "approve"} \
+                if reply else False
+            self.memory.add_event("user_speech", reply)
+            self._say("Okay, doing it." if approved else "Okay, I won't.")
+            return approved
+        self._say("No answer, so I skipped that step.")
+        return False
 
     def receive_user_message(self, text: str):
         """Called externally when user speaks — queues it for processing."""

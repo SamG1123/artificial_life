@@ -286,13 +286,20 @@ class AgentController:
         # ── Layer 7 — Action ─────────────────────────────────────
         if self.headless:
             self.executor = _HeadlessExecutor(self.exp_logger)
-        else:
+        elif os.getenv("AGENT_EXECUTOR", "task").lower() == "legacy":
+            # Old screen-reading executor (click/type loop driven by JSON prompts).
             from automation.executor import AutomationExecutor as AutomationExecutor_mod
 
             self.executor = AutomationExecutor_mod(
                 reasoning_engine=self.reasoning,
                 experience_logger=self.exp_logger,
             )
+        else:
+            # Tool-calling TaskAgent: shell, files, web, browser and desktop tools.
+            # Its confirmation prompts are routed through the brain (wired below).
+            from automation.task_agent import TaskAgent
+
+            self.executor = TaskAgent(experience_logger=self.exp_logger)
 
         # ── Layer 8 — Cognition ──────────────────────────────────
         self.brain = CognitiveBrain(
@@ -321,6 +328,10 @@ class AgentController:
 
         # Wire voice input → brain
         self.ears.brain = self.brain
+
+        # Risky TaskAgent actions ask the user through the brain (voice or text).
+        if hasattr(self.executor, "confirm"):
+            self.executor.confirm = self.brain.ask_confirmation
 
         # ── Layer 9 — Persistence & Monitoring ─────────────────
         self.checkpoint = StateCheckpoint(
@@ -427,6 +438,10 @@ class AgentController:
             self.reasoning.planner.scheduler._save()
         except Exception as e:
             log.warning("Failed to persist scheduled tasks: %s", e)
+        try:
+            self.memory.flush()
+        except Exception as e:
+            log.warning("Failed to persist associative memory: %s", e)
         
         # Stop idle monitor and cancel background tasks
         self.idle_monitor.stop()

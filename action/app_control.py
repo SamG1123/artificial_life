@@ -8,6 +8,23 @@ import os
 import time
 import subprocess
 import shutil
+import re
+
+try:
+    import easyocr
+except ImportError:
+    easyocr = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+if os.name == "nt":
+    try:
+        import winreg
+    except ImportError:
+        winreg = None
 
 import pyautogui as pag
 
@@ -28,6 +45,7 @@ class AppController(BaseController):
     def __init__(self):
         self._last_result: str = ""
         self._undo_stack: list[UndoEntry] = []
+        self._ocr_reader = None
 
     # ── BaseController ───────────────────────────────────────────
 
@@ -70,23 +88,18 @@ class AppController(BaseController):
             return False
 
     def _launch_windows_app(self, app: str) -> bool:
-        resolved = self._resolve_windows_app(app)
         try:
-            if resolved.startswith(("steam://", "http://", "https://")):
-                os.startfile(resolved)
-            elif os.path.isfile(resolved):
-                subprocess.Popen([resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif shutil.which(resolved):
-                subprocess.Popen([resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                os.startfile(resolved)
-            return True
+            if self._launch_windows_via_start_menu(app):
+                return True
+
+            return False
         except Exception as e:
-            log.warning("Windows launch failed for %s -> %s: %s", app, resolved, e)
+            log.warning("Windows launch failed for %s: %s", app, e)
             return False
 
     def _resolve_windows_app(self, app: str) -> str:
         target = app.strip().lower()
+        normalized_target = self._normalize_app_name(target)
 
         if target in {"steam", "steam app", "steam application"}:
             candidates = [
@@ -99,6 +112,14 @@ class AppController(BaseController):
                     return candidate
             return "steam://open/main"
 
+        shortcut = self._find_windows_shortcut(app)
+        if shortcut:
+            return shortcut
+
+        app_path = self._find_windows_app_path(app)
+        if app_path:
+            return app_path
+
         if target.endswith(".exe") or os.path.sep in target:
             return app
 
@@ -107,7 +128,174 @@ class AppController(BaseController):
         if which:
             return which
 
+        if normalized_target:
+            shortcut = self._find_windows_shortcut(normalized_target)
+            if shortcut:
+                return shortcut
+
         return app
+
+    def _find_windows_shortcut(self, app: str) -> str | None:
+        search_roots = [
+            os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+            os.path.expandvars(r"%AppData%\Microsoft\Windows\Start Menu\Programs"),
+        ]
+        normalized_target = self._normalize_app_name(app)
+
+        candidates: list[tuple[int, str]] = []
+        for root in search_roots:
+            if not os.path.isdir(root):
+                continue
+            for dirpath, _, filenames in os.walk(root):
+                for filename in filenames:
+                    if not filename.lower().endswith(".lnk"):
+                        continue
+                    full_path = os.path.join(dirpath, filename)
+                    shortcut_name = self._normalize_app_name(os.path.splitext(filename)[0])
+                    if not shortcut_name:
+                        continue
+                    score = self._match_score(normalized_target, shortcut_name)
+                    if score > 0:
+                        candidates.append((score, full_path))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    def _find_windows_app_path(self, app: str) -> str | None:
+        exe_name = self._normalize_app_name(app)
+        if not exe_name:
+            return None
+
+        candidates = [
+            shutil.which(exe_name),
+            shutil.which(f"{exe_name}.exe"),
+        ]
+
+        if winreg is not None:
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}.exe") as key:
+                        value, _ = winreg.QueryValueEx(key, None)
+                        if value:
+                            candidates.append(value)
+                except OSError:
+                    pass
+
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate):
+                return candidate
+
+        return None
+
+    def _launch_windows_via_start_menu(self, app: str) -> bool:
+        """Open the Start menu and use OCR to click the matching result."""
+        if easyocr is None or np is None:
+            return False
+
+        try:
+            if self._click_ocr_match(app):
+                return True
+
+            pag.press("win")
+            time.sleep(0.7)
+            if self._click_ocr_match(app):
+                pag.press("enter")
+                time.sleep(1.5)
+                return True
+
+            pag.write(app, interval=0.03)
+            time.sleep(0.8)
+            if self._click_ocr_match(app):
+                pag.press("enter")
+                time.sleep(1.5)
+                return True
+
+            pag.press("enter")
+            time.sleep(1.5)
+            return self._find_windows(app) != []
+        except Exception as e:
+            log.warning("Start menu launch failed for %s: %s", app, e)
+            return False
+
+    def _get_ocr_reader(self):
+        if easyocr is None or np is None:
+            return None
+        if self._ocr_reader is False:
+            return None
+        if self._ocr_reader is None:
+            try:
+                self._ocr_reader = easyocr.Reader(['en'], gpu=False)
+            except Exception as e:
+                log.warning("OCR reader unavailable: %s", e)
+                self._ocr_reader = False
+                return None
+        return self._ocr_reader
+
+    def _read_screen_text(self):
+        reader = self._get_ocr_reader()
+        if reader is None:
+            return []
+
+        try:
+            screenshot = pag.screenshot()
+            image_array = np.array(screenshot)
+            return reader.readtext(image_array)
+        except Exception as e:
+            log.warning("OCR screen read failed: %s", e)
+            return []
+
+    def _click_ocr_match(self, app: str) -> bool:
+        normalized_target = self._normalize_app_name(app)
+        results = self._read_screen_text()
+        if not results:
+            return False
+
+        best_match: tuple[int, list[list[float]]] | None = None
+        for box, text, confidence in results:
+            if confidence < 0.35:
+                continue
+            normalized_text = self._normalize_app_name(text)
+            score = self._match_score(normalized_target, normalized_text)
+            if score <= 0:
+                continue
+            if best_match is None or score > best_match[0]:
+                best_match = (score, box)
+
+        if best_match is None:
+            return False
+
+        box = best_match[1]
+        x = int(sum(point[0] for point in box) / 4)
+        y = int(sum(point[1] for point in box) / 4)
+        pag.click(x, y)
+        time.sleep(1)
+        return True
+
+    @staticmethod
+    def _normalize_app_name(app: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", app.lower())
+
+    @staticmethod
+    def _match_score(goal: str, candidate: str) -> int:
+        if not goal or not candidate:
+            return 0
+        if goal == candidate:
+            return 100
+        if goal in candidate or candidate in goal:
+            return 80
+
+        goal_tokens = {token for token in re.split(r"[^a-z0-9]+", goal) if token}
+        candidate_tokens = {token for token in re.split(r"[^a-z0-9]+", candidate) if token}
+        if not goal_tokens or not candidate_tokens:
+            return 0
+
+        overlap = len(goal_tokens & candidate_tokens)
+        if overlap == 0:
+            return 0
+        return 40 + overlap * 10
 
     def close_app(self, app_name: str) -> str:
         """Close a window whose title contains *app_name*."""

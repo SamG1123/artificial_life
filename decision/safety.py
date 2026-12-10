@@ -38,7 +38,7 @@ class SafetyVerdict(Enum):
 _DANGEROUS_COMMANDS = [
     r"\brm\s+(-rf?|--recursive)",
     r"\bdel\s+/[sfq]",
-    r"\bformat\b",
+    r"\bformat\b(?!-)",          # format C: (but not Format-List / Format-Table)
     r"\bshutdown\b",
     r"\brestart\b",
     r"\breboot\b",

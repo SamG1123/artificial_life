@@ -47,11 +47,28 @@ class MemoryManager:
         self.semantic = SemanticMemory(self._store_dir)
         self.vector = VectorMemory(self._store_dir)
         self.knowledge_graph = KnowledgeGraph(self._store_dir)
+        self.pcmdb = self._init_pcmdb()
 
         # Active projects — persistent multi-session goals
         self._projects_path = os.path.join(self._store_dir, self._PROJECTS_FILE)
         self._projects_lock = Lock()
         self._projects: list[dict] = self._load_projects()
+
+    def _init_pcmdb(self):
+        """Associative memory (PCMDB). Off with PCMDB_ENABLED=0."""
+        if os.getenv("PCMDB_ENABLED", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        try:
+            from pcmdb import PCMDB, HashEmbedder
+
+            embedder = getattr(self.vector, "_embedder", None)
+            if getattr(embedder, "backend", "") != "sentence-transformers":
+                embedder = HashEmbedder()
+            return PCMDB(os.path.join(self._store_dir, "pcmdb"), embedder=embedder)
+        except Exception as e:  # never let it stop the agent starting
+            import logging
+            logging.getLogger("memory").warning("PCMDB disabled: %s", e)
+            return None
 
     # ── Active Projects API ──────────────────────────────────────
 
@@ -181,6 +198,7 @@ class MemoryManager:
             "vector_items": self.vector.size,
             "vector_categories": self.vector.category_counts(),
             "vector_embedder": self.vector.embedder_info,
+            "pcmdb": self.pcmdb.stats() if self.pcmdb else None,
         }
 
 
@@ -220,6 +238,11 @@ class MemorySystem(MemoryManager):
             label=f"episode: {goal[:60]}",
             metadata={"goal": goal, "success": success, "steps": steps},
         )
+        # Failures are kept a little stronger: they are the lessons.
+        self.remember(f"Goal: {goal}. Outcome: {outcome}.", kind="episode",
+                      importance=0.55 if success else 0.65,
+                      cues=["success" if success else "failure"],
+                      meta={"steps": steps, "success": success})
 
     def get_recent_episodes(self, n: int = 5) -> list:
         return self.episodic.get_recent(n)
@@ -232,18 +255,23 @@ class MemorySystem(MemoryManager):
     def learn_fact(self, fact: str) -> None:
         self.semantic.learn_fact(fact)
         self._auto_embed_text("fact", fact, label=f"fact: {fact[:60]}")
+        self.remember(fact, kind="fact", importance=0.8)
 
     def learn_preference(self, preference: str) -> None:
         self.semantic.learn_preference(preference)
         self._auto_embed_text("preference", preference, label=f"pref: {preference[:60]}")
+        self.remember(preference, kind="preference", importance=0.75, cues=["preference"])
 
     def add_self_note(self, note: str) -> None:
         self.semantic.add_self_note(note)
         self._auto_embed_text("self_note", note, label=f"self: {note[:60]}")
+        self.remember(note, kind="self_note", importance=0.6)
 
     def set_user_name(self, name: str) -> None:
         self.semantic.set_user_name(name)
         self._auto_embed_text("profile", f"User name is {name}", label=f"user_name:{name}")
+        self.remember(f"The user's name is {name}.", kind="profile", importance=0.95,
+                      cues=[name, "user name"])
 
     def get_long_term_summary(self) -> str:
         return self.semantic.get_summary()
@@ -260,6 +288,13 @@ class MemorySystem(MemoryManager):
                 label=f"kg:{source[:20]}-{relation[:20]}-{target[:20]}",
                 metadata={"source": source, "relation": relation, "target": target, "confidence": confidence},
             )
+            self.remember(f"{source} {relation} {target}.", kind="knowledge",
+                          importance=0.7, cues=[source, target])
+            if self.pcmdb is not None:
+                try:
+                    self.pcmdb.associate(source, target, weight=confidence, relation=relation)
+                except Exception:
+                    pass
         return ok
 
     def add_entity(self, name: str, entity_type: str = "thing",
@@ -272,6 +307,44 @@ class MemorySystem(MemoryManager):
 
     def get_knowledge_summary(self) -> str:
         return self.knowledge_graph.get_summary()
+
+    # ── Associative memory (PCMDB) ───────────────────────────────
+
+    def remember(self, text: str, *, kind: str = "event", importance: float = 0.5,
+                 context: dict | None = None, cues: list[str] | None = None,
+                 meta: dict | None = None) -> str | None:
+        """Store an experience in associative memory. Returns its id or None."""
+        if self.pcmdb is None or not text:
+            return None
+        try:
+            return self.pcmdb.store(text, kind=kind, importance=importance,
+                                    context=context, cues=cues, meta=meta)
+        except Exception:
+            return None
+
+    def recall_context(self, query: str, *, limit: int = 4,
+                       context: dict | None = None) -> str:
+        """Memories cued by *query*, formatted for an LLM prompt ('' if none)."""
+        if self.pcmdb is None or not query:
+            return ""
+        return self.pcmdb.context_text(query, limit=limit, context=context)
+
+    def recall_associative(self, query: str, *, limit: int = 5,
+                           context: dict | None = None, reconstruct: bool = False) -> dict:
+        if self.pcmdb is None:
+            return {"hits": [], "null_probability": 1.0}
+        return self.pcmdb.recall(query, limit=limit, context=context,
+                                 reconstruct_memory=reconstruct)
+
+    def consolidate_associative(self) -> dict:
+        """Sleep-time consolidation: decay, merge, drop old text, forget."""
+        if self.pcmdb is None:
+            return {}
+        return self.pcmdb.consolidate()
+
+    def flush(self) -> None:
+        if self.pcmdb is not None:
+            self.pcmdb.flush()
 
     # ── Vector auto-embedding helpers ───────────────────────────
 

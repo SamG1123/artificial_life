@@ -1,4 +1,5 @@
 from io import BytesIO
+from config import GROQ_VISION_MODEL
 import cv2
 import numpy as np
 from PIL import Image
@@ -141,7 +142,7 @@ class ObjectDetection:
         pil_image.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode()
         message = self.groq_client.chat.completions.create(
-            model="meta-llama/llama-4-scout-17b-16e-instruct",
+            model=GROQ_VISION_MODEL,
             messages=[
                 {
                     "role": "user",

@@ -1,4 +1,5 @@
 from automation import browser_control
+from config import GROQ_TEXT_MODEL
 from automation.screen_stream import ContinuousScreenStream
 import sys
 import os
@@ -36,9 +37,10 @@ import numpy as np
 import reasoning_model
 from reasoning import ReasoningEngine
 from decision import SafetyValidator, SafetyVerdict, DecisionRouter
-from action import AppController, SystemController, CameraController
+from action import AppController, SystemController, CameraController, OfficeController
 from learning import ExperienceLogger
 from PIL import Image
+from action.action_validator import validate_action
 
 pag.PAUSE = 0.15  # small pause between pyautogui calls for reliability
 
@@ -63,7 +65,8 @@ class AutomationExecutor:
         self.element_id = 0
         self.screen_state = {"resolution": (self.width, self.height), "elements": []}
         # Reasoning engine (new) with backward-compat fallback
-        self.engine = reasoning_engine or ReasoningEngine()
+        # If no engine provided, create one and inject the experience logger
+        self.engine = reasoning_engine or ReasoningEngine(experience_logger=self.exp_logger)
         self.reason = self.engine  # backward compat — exposes query_model*()
         self.action_history = []
         self._last_screen_hash = None
@@ -84,6 +87,7 @@ class AutomationExecutor:
         self.app_ctrl = AppController()
         self.sys_ctrl = SystemController()
         self.cam_ctrl = CameraController(vision_model=self.vision)
+        self.office_ctrl = OfficeController()
 
         # Learning — experience logger
         self.exp_logger = experience_logger or ExperienceLogger()
@@ -95,7 +99,7 @@ class AutomationExecutor:
         self._desktop_dir = os.path.join(self._home_dir, 'Desktop')
 
         # ── Rollback tracking ──────────────────────────────────────
-        self._controllers = [self.app_ctrl, self.sys_ctrl, self.cam_ctrl]
+        self._controllers = [self.app_ctrl, self.sys_ctrl, self.cam_ctrl, self.office_ctrl]
         self._consecutive_failures = 0
         self._MAX_CONSECUTIVE_FAILURES = 5
 
@@ -394,6 +398,16 @@ class AutomationExecutor:
         elif action == "mouse_drag":
             self._do_mouse_drag(action_dict)
 
+        elif action == "add_slide":
+            title = action_dict.get("title", "")
+            body = action_dict.get("body", action_dict.get("content", ""))
+            res = self.office_ctrl.add_slide(title=title, body=body)
+            self._last_action_result = res
+            if res.startswith("SUCCESS"):
+                return False
+            else:
+                return False
+
         elif action == "mouse_click_xy":
             x, y = action_dict.get("x", 0), action_dict.get("y", 0)
             log.debug("Clicking at (%d, %d)", x, y)
@@ -498,19 +512,65 @@ class AutomationExecutor:
             pag.scroll(amount)
 
     def _do_open_app(self, app_name: str):
-        self._last_action_result = self.app_ctrl.open_app(app_name)
+        resolved_app = self._resolve_app_from_context(app_name)
+        log.info("Opening app requested=%s resolved=%s", app_name, resolved_app)
+        # If the resolved app looks like PowerPoint, prefer the OfficeController
+        low = (resolved_app or "").lower()
+        if "powerpoint" in low or low in {"ppt", "pptx", "powerpnt", "presentation", "slides"}:
+            try:
+                self._last_action_result = self.office_ctrl.create_presentation()
+                return
+            except Exception as e:
+                log.warning("OfficeController failed, falling back to AppController: %s", e)
+
+        self._last_action_result = self.app_ctrl.open_app(resolved_app)
+
+    def _resolve_app_from_context(self, app_name: str) -> str:
+        """Infer the most likely app from what is visible on screen first."""
+        requested = (app_name or "").strip()
+
+        screen_bits = [
+            self.screen_state.get("title", "") or "",
+            self.screen_state.get("url", "") or "",
+            self.screen_state.get("page_text", "") or "",
+            self.screen_state.get("window_context", "") or "",
+        ]
+        screen_text = " ".join(bit.lower() for bit in screen_bits if bit)
+        visible_text = " ".join(
+            (element.get("text") or "").lower()
+            for element in self.screen_state.get("elements", [])[:40]
+        )
+        context = f"{requested.lower()} {self.goal or ''} {screen_text} {visible_text}"
+
+        screen_first_map = [
+            ("powerpoint", ("powerpoint", "presentation", "slides", "ppt", "slide")),
+            ("word", ("word", "document", "report", "essay", "letter")),
+            ("excel", ("excel", "spreadsheet", "worksheet", "budget", "csv")),
+            ("chrome", ("chrome", "browser", "website", "search", "google", "youtube", "video")),
+            ("mspaint", ("paint", "draw", "sketch", "image", "picture")),
+            ("notepad", ("notepad", "notes", "plain text", "text editor")),
+            ("explorer", ("file explorer", "explorer", "folder", "downloads", "documents", "desktop")),
+        ]
+
+        for canonical, cues in screen_first_map:
+            if any(cue in context for cue in cues):
+                return canonical
+
+        # If nothing on screen helps, use the explicit request as the fallback.
+        return requested or (self.goal or "")
 
     def _do_open_browser(self, query: str):
         if not query:
             log.warning("open_browser action missing query")
             return
-        log.info("Opening browser and searching: %s", query)
+        search_query = self._extract_search_query(query)
+        log.info("Opening browser and searching: %s", search_query)
         if not self.browser.is_running:
             self.browser.start_browser()
         self._browser_mode = True
 
-        if self._looks_like_latest_video_goal(query):
-            channel_url = self._guess_youtube_channel_url(query)
+        if self._looks_like_latest_video_goal(search_query):
+            channel_url = self._guess_youtube_channel_url(search_query)
             if channel_url:
                 log.info("Using YouTube channel videos page: %s", channel_url)
                 self.browser.navigate(channel_url)
@@ -518,11 +578,11 @@ class AutomationExecutor:
                 if self._click_first_youtube_video():
                     return
 
-        cleaned_query = self._clean_search_query(query)
+        cleaned_query = self._clean_search_query(search_query)
         self.browser.search(cleaned_query)
         time.sleep(1.5)
 
-        if self._looks_like_latest_video_goal(query):
+        if self._looks_like_latest_video_goal(search_query):
             self._click_first_youtube_video()
 
     def _clean_search_query(self, query: str) -> str:
@@ -533,6 +593,41 @@ class AutomationExecutor:
         cleaned = re.sub(r"\busing\s+browser\b", "", cleaned, flags=re.I)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned
+
+    def _extract_search_query(self, query: str) -> str:
+        """Reduce a full goal to the topic terms we actually want to search."""
+        text = query.strip()
+        lowered = text.lower()
+
+        # Pull out the first obvious topic phrase after a cue word.
+        cue_patterns = [
+            r"\b(?:about|on|for|of|regarding)\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|\s+save\b|\s+to\s+downloads?\b|\s+in\s+downloads?\b|$)",
+            r"\bwhat\s+is\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+            r"\bwho\s+is\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+            r"\bhow\s+to\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+        ]
+        for pattern in cue_patterns:
+            match = re.search(pattern, lowered, flags=re.I)
+            if match:
+                topic = match.group(1).strip()
+                break
+        else:
+            topic = text
+
+        topic = re.sub(r"\b(?:create|write|make|open|search|find|look\s*up|research|read|give\s+me|tell\s+me|help\s+me|please)\b", "", topic, flags=re.I)
+        topic = re.sub(r"\b(?:document|report|essay|article|summary|notes?)\b", "", topic, flags=re.I)
+        topic = re.sub(r"\b(?:save|saved|saving)\s+(?:it\s+)?(?:in|to)\s+downloads?\b", "", topic, flags=re.I)
+        topic = re.sub(r"\bdownloads?\b", "", topic, flags=re.I)
+        topic = re.sub(r"\s+", " ", topic).strip(" ,.;:-")
+
+        if not topic:
+            topic = text
+
+        # Keep the query concise so the browser searches the topic, not the instruction.
+        tokens = topic.split()
+        if len(tokens) > 10:
+            topic = " ".join(tokens[:10])
+        return topic
 
     def _maybe_follow_visible_result(self, goal: str) -> bool:
         """Use the current visible page to pick the next obvious result."""
@@ -740,7 +835,7 @@ Rules:
 
         try:
             response = self.reason.groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model=GROQ_TEXT_MODEL,
                 messages=[
                     {"role": "system", "content": "Output only valid JSON arrays. No markdown."},
                     {"role": "user", "content": prompt},
@@ -1013,6 +1108,43 @@ Rules:
                     user_context=history_context,
                 )
 
+            # Validate the action coming from the reasoning engine. If invalid,
+            # attempt to fall back to a deterministic local fallback policy.
+            try:
+                ok, errors = validate_action(action_dict)
+            except Exception:
+                ok = False
+                errors = ["validation exception"]
+
+            if not ok:
+                log.warning("Invalid action from policy: %s — errors: %s", action_dict, errors)
+                # Try a deterministic local fallback if available
+                fallback = None
+                try:
+                    if hasattr(self.engine, 'policy') and hasattr(self.engine.policy, 'local_fallback'):
+                        fallback = self.engine.policy.local_fallback.select_action(
+                            self.goal, filtered_elements, history_context,
+                            screenshot_b64=self._current_screenshot_b64,
+                            screen_resolution=(self.width, self.height),
+                        )
+                except Exception:
+                    fallback = None
+
+                if fallback:
+                    log.info("Using local fallback action: %s", fallback)
+                    action_dict = fallback
+                else:
+                    log.info("No fallback available — skipping this step.")
+                    self._last_action_result = "FAILED: invalid_action"
+                    self.action_history.append({
+                        "step": step,
+                        "action": action_dict,
+                        "result": "FAILED: invalid_action",
+                        "url": self.screen_state.get("url", ""),
+                    })
+                    time.sleep(STEP_DELAY)
+                    continue
+
             # 4. Act
             self._last_action_result = ""
             self.goal_completed = self.dispatch_action(action_dict)
@@ -1150,6 +1282,10 @@ Rules:
             "stackoverflow", "github", "online",
         ]
         g = goal.lower()
+        if "downloads" in g and any(word in g for word in ("save", "store", "folder", "file")):
+            return False
+        if "download" in g and any(word in g for word in ("save", "store", "folder", "file")):
+            return False
         return any(kw in g for kw in web_keywords)
 
     def _hash_screenshot(self, screenshot) -> str:

@@ -25,6 +25,17 @@ class LocalFallbackModel:
         "chrome": "chrome",
         "google chrome": "chrome",
         "browser": "chrome",
+        "powerpoint": "powerpoint",
+        "power point": "powerpoint",
+        "ppt": "powerpoint",
+        "presentation": "powerpoint",
+        "slides": "powerpoint",
+        "word": "word",
+        "document": "word",
+        "docs": "word",
+        "excel": "excel",
+        "spreadsheet": "excel",
+        "sheet": "excel",
         "file explorer": "explorer",
         "explorer": "explorer",
         "settings": "settings",
@@ -232,14 +243,16 @@ class LocalFallbackModel:
         lowered = goal.lower()
 
         app_name = self._extract_app_name(lowered)
+        if not app_name:
+            app_name = self._infer_app_from_goal(lowered, elements, history_context)
         if app_name:
             return {"action": "open_app", "app_name": app_name}
 
         if any(word in lowered for word in ("search", "look up", "find", "browse", "youtube", "video", "website")):
-            return {"action": "open_browser", "query": goal}
+            return {"action": "open_browser", "query": self._infer_search_query(goal)}
 
         if "latest video" in lowered or "newest video" in lowered:
-            return {"action": "open_browser", "query": goal}
+            return {"action": "open_browser", "query": self._infer_search_query(goal)}
 
         for element in elements:
             href = (element.get("href") or "").lower()
@@ -256,6 +269,72 @@ class LocalFallbackModel:
             if alias in lowered_text:
                 return canonical
         return None
+
+    def _infer_app_from_goal(self, lowered_text: str, elements: list[dict], history_context: str) -> str | None:
+        if any(word in lowered_text for word in ("presentation", "slides", "slide deck", "powerpoint", "ppt")):
+            return "powerpoint"
+        if any(word in lowered_text for word in ("document", "write", "draft", "report", "essay", "letter")):
+            return "word"
+        if any(word in lowered_text for word in ("spreadsheet", "table", "worksheet", "budget", "csv", "excel")):
+            return "excel"
+        if any(word in lowered_text for word in ("browse", "search", "website", "video", "youtube", "web", "open the site")):
+            return "chrome"
+        if any(word in lowered_text for word in ("draw", "sketch", "paint", "image", "picture")):
+            return "mspaint"
+        if any(word in lowered_text for word in ("file", "folder", "download", "explore")):
+            return "explorer"
+
+        context_text = " ".join(
+            [lowered_text, history_context.lower()]
+            + [(element.get("text") or "").lower() for element in elements[:10]]
+        )
+        if any(word in context_text for word in ("powerpoint", "presentation", "slides", "ppt")):
+            return "powerpoint"
+        if any(word in context_text for word in ("word", "document", "report", "essay", "letter")):
+            return "word"
+        if any(word in context_text for word in ("excel", "spreadsheet", "worksheet", "budget", "csv")):
+            return "excel"
+        if "powerpoint" in context_text or "slide" in context_text:
+            return "powerpoint"
+        if "excel" in context_text or "spreadsheet" in context_text:
+            return "excel"
+        if "word" in context_text or "document" in context_text:
+            return "word"
+        if any(word in context_text for word in ("youtube", "search", "browse", "website", "browser")):
+            return "chrome"
+        return None
+
+    @staticmethod
+    def _infer_search_query(goal: str) -> str:
+        text = goal.strip()
+        lowered = text.lower()
+
+        patterns = [
+            r"\b(?:about|on|for|of|regarding)\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|\s+save\b|\s+to\s+downloads?\b|\s+in\s+downloads?\b|$)",
+            r"\bwhat\s+is\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+            r"\bwho\s+is\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+            r"\bhow\s+to\s+(.+?)(?:\s+in\s+\d+\s+words|\s+and\s+save\b|$)",
+        ]
+        topic = text
+        for pattern in patterns:
+            match = re.search(pattern, lowered, flags=re.I)
+            if match:
+                topic = match.group(1).strip()
+                break
+
+        topic = re.sub(r"\b(?:create|write|make|open|search|find|look\s*up|research|read|give\s+me|tell\s+me|help\s+me|please)\b", "", topic, flags=re.I)
+        topic = re.sub(r"\b(?:document|report|essay|article|summary|notes?)\b", "", topic, flags=re.I)
+        topic = re.sub(r"\b(?:save|saved|saving)\s+(?:it\s+)?(?:in|to)\s+downloads?\b", "", topic, flags=re.I)
+        topic = re.sub(r"\bdownloads?\b", "", topic, flags=re.I)
+        topic = re.sub(r"\s+", " ", topic).strip(" ,.;:-")
+
+        if not topic:
+            topic = text
+
+        tokens = topic.split()
+        if len(tokens) > 10:
+            topic = " ".join(tokens[:10])
+        return topic
 
     @staticmethod
     def _normalize_input_result(result: dict[str, Any], user_input: str) -> dict[str, Any]:
