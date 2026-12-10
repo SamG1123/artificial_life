@@ -256,6 +256,7 @@ class CognitiveBrain:
                         f"Compressed memories → {result['insights_stored']} insights stored")
             except Exception as e:
                 log.warning("Memory compression failed: %s", e)
+            self._consolidate_associative()
 
         if self.self_improver and self._ticks_since_improvement >= self.IMPROVEMENT_INTERVAL:
             self._ticks_since_improvement = 0
@@ -522,6 +523,16 @@ class CognitiveBrain:
         if self.dialogue and response:
             self.dialogue.ingest_assistant(response)
 
+        # Keep the exchange as one associative memory.
+        if hasattr(self.memory, "remember"):
+            exchange = f"User: {user_input}"
+            if response:
+                exchange += f"\nMe: {response}"
+            if goal and action_type != "chat":
+                exchange += f"\nTask: {goal}"
+            self.memory.remember(exchange, kind="conversation", importance=0.5,
+                                 context=self._memory_context())
+
     def _think_about_input(self, user_input: str) -> dict:
         """Use LLM to decide how to handle user input."""
         # Use world state context if available, otherwise build manually
@@ -562,6 +573,12 @@ class CognitiveBrain:
         if self.dialogue:
             dialogue_context = self.dialogue.get_context_summary(3)
 
+        # Memories this input reminds us of (associative recall)
+        recall_context = ""
+        if hasattr(self.memory, "recall_context"):
+            recall_context = self.memory.recall_context(
+                user_input, limit=4, context=self._memory_context())
+
         prompt = f"""{PERSONA}
 
 CURRENT STATE:
@@ -579,6 +596,8 @@ WORLD CONTEXT:
 {f"PREFERENCES:{chr(10)}{preference_context}" if preference_context else ""}
 
 {f"DIALOGUE STATE:{chr(10)}{dialogue_context}" if dialogue_context else ""}
+
+{f"THIS REMINDS YOU OF (associative memory, p = how likely it is the relevant memory):{chr(10)}{recall_context}" if recall_context else ""}
 
 RECENT CONVERSATION:
 {conversation_history if conversation_history else "(no prior conversation)"}
@@ -676,6 +695,12 @@ Rules:
                 project_ctx = self.memory.get_projects_summary(3)
             if project_ctx:
                 world_ctx = f"{world_ctx}\n\n{project_ctx}"
+
+            # Past experiences related to this goal (associative recall)
+            if hasattr(self.memory, "recall_context"):
+                related = self.memory.recall_context(goal, limit=3)
+                if related:
+                    world_ctx = f"{world_ctx}\n\nRELATED PAST EXPERIENCE:\n{related}"
 
             plan = self.reasoning.set_goal(goal, world_ctx)
             self.memory.add_event("thought",
@@ -946,9 +971,31 @@ Output ONLY valid JSON."""
 
     # ── Dreaming ─────────────────────────────────────────────────────
 
+    def _memory_context(self) -> dict | None:
+        """Current emotion as a memory cue (for mood-congruent store/recall)."""
+        if not self.behavior:
+            return None
+        try:
+            dominant = self.behavior.emotion.dominant()
+            return {"emotion": dominant} if dominant else None
+        except Exception:
+            return None
+
+    def _consolidate_associative(self) -> None:
+        if not hasattr(self.memory, "consolidate_associative"):
+            return
+        try:
+            stats = self.memory.consolidate_associative()
+            if stats and (stats.get("merged") or stats.get("forgotten")):
+                log.info("Associative memory consolidated: %s", stats)
+        except Exception as e:
+            log.warning("Associative consolidation failed: %s", e)
+
     def _dream_cycle(self):
         """Run a dream cycle during sleep."""
         log.debug("Dreaming...")
+        # Sleep is when memories are consolidated.
+        self._consolidate_associative()
 
         if self.behavior:
             self.behavior.emotion.react("interesting_observation", "dreaming")

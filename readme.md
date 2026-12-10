@@ -16,6 +16,7 @@ An always-on desktop AI agent for Windows, with each part modelled on how a livi
 | Perception | `perception/` | Screen, camera, audio, system sensors, user idle monitor |
 | World state | `world_state.py` | One shared model of what is happening now |
 | Memory | `memory/` | Short-term, episodic, semantic, vector and knowledge-graph memory, with compression |
+| Associative memory | `pcmdb/` | PCMDB: memories as sparse cue graphs, recalled probabilistically from partial cues and reconstructed by pattern completion (no LLM) |
 | Emotion | `emotion/` | Personality, mood and emotion that shape behaviour |
 | Reasoning | `reasoning/` | Planner, LLM action policies, scheduler |
 | Safety | `decision/` | Rates every action and allows it, asks first, or blocks it |
@@ -109,6 +110,32 @@ pytest
 ```
 
 Unit tests replace pyautogui with a no-op stub (see `tests/conftest.py`), so they never move your mouse. The Office integration test runs only on Windows with `RUN_INTEGRATION=1`.
+
+## Associative Memory (PCMDB)
+
+`pcmdb/` is a new kind of memory store: the **Probabilistic Cognitive Memory Database**. It doesn't store whole memories and fetch them by similarity. It stores sparse, weighted **cues** (people, things, places, feelings, times) and the links between them, then works out which memory a partial cue most likely refers to. Its research core is **PCGM** (Probabilistic Cue Graph Memory, `pcmdb/pcgm.py`). See [`pcmdb/DESIGN.md`](pcmdb/DESIGN.md) for how PCGM and PCMDB differ and for the maths.
+
+- **Recall:** cue matching (exact or fuzzy) → spreading activation → a Bayesian posterior over memories, with a "no memory matches" option, so weak cues give "I don't remember" instead of a wrong guess.
+- **Prior:** memories that are recent, used often or important are more likely (ACT-R base-level activation). Recalling a memory strengthens it.
+- **Consolidation (during sleep):** links decay, near-duplicates merge, raw text older than 7 days is dropped (the memory becomes cue-only), and weak memories are forgotten.
+- **Reconstruction:** mathematical pattern completion. Every cue of the remembered event gets a probability (combining the recall posterior and the association graph) and is marked as supported or inferred.
+- **No LLM inside.** The agent's LLM is a consumer: it reads what PCMDB recalls and writes the reply.
+
+The agent stores conversations, task episodes, facts, preferences and knowledge in it, and adds what each input "reminds it of" to its decision and planning prompts. It also sends its current emotion as a cue, which gives mood-congruent recall. Set `PCMDB_ENABLED=0` to switch it off.
+
+Try it with the MQL (Memory Query Language) shell:
+
+```bash
+python -m pcmdb                                     # shell on the agent's memory
+python -m pcmdb STORE Priya is a doctor in Mumbai IMPORTANCE 0.9
+python -m pcmdb RECALL doctor in mumbay RECONSTRUCT  # typo-tolerant, partial cues
+python -m pcmdb PREDICT making coffee
+python -m pcmdb.bench                               # benchmark vs vector retrieval
+```
+
+Operations: `STORE`, `RECALL`, `ASSOCIATE`, `CONSOLIDATE`, `FORGET`, `PREDICT`, plus `GET` and `STATS`. In `text_mode.py`, `/recall <cues>` and `/mql <query>` do the same while the agent runs.
+
+Without `sentence-transformers` installed, cues match by spelling (typos and word forms). With it installed, they also match by meaning ("novel" ~ "book").
 
 ## Avatar Runtime (Desktop Overlay + VTube Studio Bridge)
 
