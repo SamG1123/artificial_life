@@ -23,7 +23,15 @@ def _install_gui_stubs() -> None:
                  "press", "write", "typewrite", "hotkey", "scroll",
                  "keyDown", "keyUp", "mouseDown", "mouseUp"):
         setattr(pag, name, lambda *a, **k: None)
+    import contextlib
+    pag.hold = lambda *a, **k: contextlib.nullcontext()
     sys.modules["pyautogui"] = pag
+
+    clip = types.ModuleType("pyperclip")         # in-memory clipboard: never the real one
+    clip.buffer = ""
+    clip.copy = lambda text: setattr(clip, "buffer", text)
+    clip.paste = lambda: clip.buffer
+    sys.modules["pyperclip"] = clip
     sys.modules.setdefault("pygetwindow", types.ModuleType("pygetwindow"))
 
 

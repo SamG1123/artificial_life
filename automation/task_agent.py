@@ -19,6 +19,7 @@ import platform
 import re
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Callable
 
 from dotenv import load_dotenv
@@ -31,7 +32,7 @@ from logging_config import get_logger
 load_dotenv()
 log = get_logger("task_agent")
 
-DEFAULT_MAX_STEPS = 25
+DEFAULT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "40"))
 FULL_RESULTS_KEPT = 2        # most recent tool results kept in full
 OLD_RESULT_CHARS = 400       # older tool results are cut to this length
 
@@ -53,6 +54,32 @@ FINISH_TOOL = {
         },
     },
 }
+
+
+ENABLE_TOOLS = {
+    "type": "function",
+    "function": {
+        "name": "enable_tools",
+        "description": "Load an extra group of tools for this task. Groups: "
+                       + "; ".join(f"'{g}' = {hint}" for g, hint in ToolBox.GROUP_HINTS.items()),
+        "parameters": {
+            "type": "object",
+            "properties": {"group": {"type": "string", "enum": list(ToolBox.GROUPS)}},
+            "required": ["group"],
+        },
+    },
+}
+
+_GROUP_WORDS = {
+    "browser": re.compile(r"\b(browser|chrome|website|web ?site|web ?page|log ?in|sign ?in|form|"
+                          r"https?://|www\.|\.com\b|youtube|gmail)", re.I),
+    "office": re.compile(r"\b(excel|word|spreadsheet|workbook|worksheet|xlsx?|docx?|cells?)\b", re.I),
+}
+
+
+def groups_for(goal: str) -> set[str]:
+    """Tool groups a task obviously needs, from its wording."""
+    return {g for g, rx in _GROUP_WORDS.items() if rx.search(goal or "")}
 
 
 @dataclass
@@ -96,10 +123,18 @@ How to work:
    for the browser.
    Refer to page elements by the numbers returned by browser_read/browser_open.
 3. Desktop apps: open_app, then window_controls to see the window's buttons/fields/text (fast, exact),
-   then click_control / type_text / press_keys, always naming the target `window`. Use screen_read and
-   click_text (OCR, slow) only when window_controls can't see what you need. Never alt-tab: use
-   list_windows and focus_window. Re-check with window_controls after important steps.
-   Don't touch windows unrelated to the task.
+   then click_control, always naming the target `window`. Fill a text field with set_text (it targets
+   that field and verifies it); use type_text only for free typing where the cursor already is.
+   Use scroll to reach content below the visible area, wait_for after actions that open dialogs or
+   load slowly, window_action to close/minimize/maximize, and drag for drag-and-drop.
+   Use screen_read and click_text (OCR, slow) only when window_controls can't see what you need.
+   Never alt-tab: use list_windows and focus_window. Re-check with window_controls after important
+   steps. Don't touch windows unrelated to the task.
+   To close a window ALWAYS use window_action close. Never use an app's File > Exit / Quit menu or
+   keyboard shortcuts for it: Exit can quit every window of that app, including the user's own
+   unsaved work.
+   Excel and Word: use excel_read/excel_write and word_read/word_write (direct and exact) instead of
+   clicking in those apps.
 4. Check results. If a tool returns an ERROR or the user declined an action, try another approach
    or explain the problem. Never claim something worked without evidence from a tool result.
 5. Never invent facts. Information you report must come from tool results.
@@ -135,7 +170,7 @@ class TaskAgent:
         self.on_step = on_step
         self.speak = speak
         self.toolbox = toolbox or ToolBox()
-        self._schemas = self.toolbox.schemas() + [FINISH_TOOL]
+        self.groups: set[str] = set()
 
         # Executor-compatible state for CognitiveBrain
         self.exp_logger = experience_logger
@@ -169,6 +204,12 @@ class TaskAgent:
         malformed = 0
         nudged = 0
         llm_retries = 0
+        last_failure, repeats = None, 0
+        self.groups = groups_for(goal)
+        schemas = self._schemas_for(self.groups)
+        # gpt-oss models reason before each answer; "low" keeps a tool step to a
+        # few seconds instead of ~30 (AGENT_REASONING_EFFORT=medium for harder tasks).
+        effort = os.getenv("AGENT_REASONING_EFFORT", "low")
 
         for step_no in range(1, self.max_steps + 1):
             self._compact(messages)
@@ -177,45 +218,31 @@ class TaskAgent:
                 resp = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
-                    tools=self._schemas,
+                    tools=schemas,
                     tool_choice="auto",
                     parallel_tool_calls=False,
                     temperature=0.1,
                     max_tokens=1024,
+                    **({"reasoning_effort": effort} if "gpt-oss" in self.model and effort else {}),
                 )
             except Exception as e:
-                if any(k in str(e) for k in ("tool_use_failed", "Parsing failed", "failed_generation")) \
+                recovered = self._recover_call(str(e), step_no)
+                if recovered is not None:
+                    resp = recovered
+                elif any(k in str(e) for k in ("tool_use_failed", "Parsing failed", "failed_generation")) \
                         and malformed < 3:
                     # The model produced an invalid tool call; ask it to retry.
                     malformed += 1
                     messages.append({"role": "user", "content":
                                      "Your last tool call was malformed. Call exactly one tool with valid JSON arguments."})
                     continue
-                err = str(e)
-                if ("429" in err or "rate limit" in err.lower()) and llm_retries < 4:
-                    llm_retries += 1
-                    if self.model != self.fallback_model:
-                        # The fallback model has its own quota: switch instead of waiting.
-                        log.warning("Rate limited on %s; switching to %s", self.model, self.fallback_model)
-                        self.model = self.fallback_model
+                else:
+                    outcome = self._handle_llm_error(e, goal, steps, llm_retries)
+                    if outcome == "retry":
+                        llm_retries += 1
                         continue
-                    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", err)
-                    wait = min(90.0, (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 15.0) + 1
-                    log.warning("Rate limited; waiting %.0fs", wait)
-                    time.sleep(wait)
-                    continue
-                transient = any(k in err.lower() for k in
-                                ("timed out", "timeout", "connection", "502", "503", "504"))
-                if transient and llm_retries < 4:
-                    llm_retries += 1
-                    wait = 3 * llm_retries
-                    log.warning("LLM call failed (%s); retrying in %ds", e, wait)
-                    time.sleep(wait)
-                    continue
-                log.error("LLM call failed: %s", e)
-                result = TaskResult(goal, False, f"I couldn't reach the language model: {e}", steps)
-                break
-
+                    result = outcome
+                    break
             log.info("step %d: LLM %.1fs (%s tokens)", step_no, time.time() - t_llm,
                      getattr(getattr(resp, "usage", None), "total_tokens", "?"))
             msg = resp.choices[0].message
@@ -258,6 +285,18 @@ class TaskAgent:
                                  "content": f"ERROR: invalid JSON arguments: {e}"})
                 continue
 
+            if name == "enable_tools":
+                group = str(args.get("group", ""))
+                if group in ToolBox.GROUPS:
+                    self.groups.add(group)
+                    schemas = self._schemas_for(self.groups)
+                    reply = f"Enabled {group} tools: {', '.join(ToolBox.GROUPS[group])}"
+                else:
+                    reply = f"ERROR: unknown group '{group}'. Groups: {', '.join(ToolBox.GROUPS)}"
+                log.info("enable_tools %s -> %s", group, reply[:80])
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": reply})
+                continue
+
             if name == "finish":
                 answer = str(args.get("answer", "")).strip()
                 if len(answer) < 3 and nudged < 2:
@@ -271,7 +310,18 @@ class TaskAgent:
             step = self._run_tool(name, args)
             steps.append(step)
             self._record(step_no, step)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": step.result})
+            content = step.result
+            key = (name, json.dumps(args, sort_keys=True))
+            if content.startswith("ERROR"):
+                repeats = repeats + 1 if key == last_failure else 0
+                last_failure = key
+                if repeats:
+                    content += ("\nYou already made this exact call and it failed the same way. "
+                                "Do something different: check list_windows, look at the parent "
+                                "window's window_controls, or try another tool.")
+            else:
+                last_failure, repeats = None, 0
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
         else:
             result = TaskResult(goal, False,
                                 f"I stopped after {self.max_steps} steps without finishing.", steps)
@@ -331,13 +381,62 @@ class TaskAgent:
             except Exception:
                 pass
 
+    def _handle_llm_error(self, e: Exception, goal: str, steps: list, llm_retries: int):
+        """Decide what to do after a failed LLM call: "retry" or a final TaskResult."""
+        err = str(e)
+        if ("429" in err or "rate limit" in err.lower()) and llm_retries < 4:
+            if self.model != self.fallback_model:
+                # The fallback model has its own quota: switch instead of waiting.
+                log.warning("Rate limited on %s; switching to %s", self.model, self.fallback_model)
+                self.model = self.fallback_model
+                return "retry"
+            m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", err)
+            wait = min(90.0, (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 15.0) + 1
+            log.warning("Rate limited; waiting %.0fs", wait)
+            time.sleep(wait)
+            return "retry"
+        transient = any(k in err.lower() for k in ("timed out", "timeout", "connection", "502", "503", "504"))
+        if transient and llm_retries < 4:
+            wait = 3 * (llm_retries + 1)
+            log.warning("LLM call failed (%s); retrying in %ds", e, wait)
+            time.sleep(wait)
+            return "retry"
+        log.error("LLM call failed: %s", e)
+        return TaskResult(goal, False, f"I couldn't reach the language model: {e}", steps)
+
+    def _recover_call(self, error: str, step_no: int):
+        """Rescue a tool call Groq rejected as malformed JSON.
+
+        gpt-oss sometimes emits arguments like {""} for a tool that takes none.
+        The error carries the generation; if it names a real tool that needs no
+        arguments, run that tool with {} instead of failing the step.
+        """
+        if "tool_use_failed" not in error and "failed_generation" not in error:
+            return None
+        m = re.search(r'\\?"name\\?":\s*\\?"([\w.:=]+)', error)
+        if not m:
+            return None
+        name = self._clean_tool_name(m.group(1))
+        tool = self.toolbox.tools.get(name)
+        if tool is None or tool.parameters.get("required"):
+            return None
+        log.info("Recovered malformed call to %s with no arguments", name)
+        call = SimpleNamespace(id=f"recovered_{step_no}",
+                               function=SimpleNamespace(name=name, arguments="{}"))
+        msg = SimpleNamespace(content="", tool_calls=[call])
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    def _schemas_for(self, groups: set[str]) -> list[dict]:
+        extra = [ENABLE_TOOLS] if set(ToolBox.GROUPS) - groups else []
+        return self.toolbox.schemas(groups) + extra + [FINISH_TOOL]
+
     def _clean_tool_name(self, raw: str) -> str:
         """gpt-oss sometimes emits names like 'functions.finish' or 'name=functions.finish'."""
         name = (raw or "").strip()
         for sep in ("=", ".", ":"):
             name = name.rsplit(sep, 1)[-1]
         name = name.strip(" '\"<>|")
-        return name if (name == "finish" or name in self.toolbox.tools) else raw
+        return name if (name in ("finish", "enable_tools") or name in self.toolbox.tools) else raw
 
     @staticmethod
     def _compact(messages: list[dict]) -> None:

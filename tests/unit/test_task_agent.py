@@ -164,3 +164,72 @@ def test_rate_limit_switches_to_fallback_model(toolbox):
     assert res.answer == "done via fallback"
     assert calls == [agent.default_model, agent.fallback_model]
     assert agent.model == agent.fallback_model  # reset at the start of the next task
+
+
+def test_repeated_failing_call_gets_a_hint(toolbox):
+    same = {"window": "Save as"}
+    agent = make_agent(toolbox, [
+        _resp(calls=[_call("focus_window", same, "a")]),
+        _resp(calls=[_call("focus_window", same, "b")]),
+        _resp(calls=[_call("finish", {"answer": "gave up", "success": False}, "c")]),
+    ])
+    toolbox.tools["focus_window"].run = lambda **kw: "ERROR: no window matching 'Save as'"
+    agent.run("save the file")
+    tool_msgs = [m["content"] for m in agent.client.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "already made this exact call" not in tool_msgs[0]
+    assert "already made this exact call" in tool_msgs[1]
+
+
+def test_reasoning_effort_low_for_gpt_oss(toolbox, monkeypatch):
+    monkeypatch.delenv("AGENT_REASONING_EFFORT", raising=False)
+    agent = make_agent(toolbox, [_resp(calls=[_call("finish", {"answer": "done", "success": True})])],
+                       model="openai/gpt-oss-120b")
+    agent.run("x")
+    assert agent.client.requests[0]["reasoning_effort"] == "low"
+
+
+def test_tool_groups_follow_the_task_wording():
+    from automation.task_agent import groups_for
+    assert groups_for("open notepad and write a list") == set()
+    assert groups_for("update the totals in budget.xlsx") == {"office"}
+    assert groups_for("log in to the website") == {"browser"}
+
+
+def test_enable_tools_adds_a_group_mid_task(toolbox):
+    agent = make_agent(toolbox, [
+        _resp(calls=[_call("enable_tools", {"group": "office"}, "a")]),
+        _resp(calls=[_call("finish", {"answer": "done", "success": True}, "b")]),
+    ])
+    agent.run("tidy up my numbers")
+    first = {t["function"]["name"] for t in agent.client.requests[0]["tools"]}
+    second = {t["function"]["name"] for t in agent.client.requests[1]["tools"]}
+    assert "excel_read" not in first and "browser_open" not in first and "enable_tools" in first
+    assert "excel_read" in second and "browser_open" not in second
+
+
+def test_malformed_no_argument_call_is_recovered(toolbox):
+    error = ("Error code: 400 - {'error': {'message': 'Failed to parse tool call arguments as JSON', "
+             "'type': 'invalid_request_error', 'code': 'tool_use_failed', "
+             "'failed_generation': '{\"name\": \"list_windows\", \"arguments\": {\"\"}\"}'}}")
+    agent = make_agent(toolbox, [_resp(calls=[_call("finish", {"answer": "Notepad is open", "success": True})])])
+    calls = {"n": 0}
+    real_create = agent.client.chat.completions.create
+
+    def create(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError(error)
+        return real_create(**kw)
+
+    agent.client.chat.completions.create = create
+    toolbox.tools["list_windows"].run = lambda **kw: "* Notepad"
+    result = agent.run("which windows are open?")
+    assert result.success
+    assert [s.tool for s in result.steps] == ["list_windows"]
+
+
+def test_malformed_call_needing_arguments_is_not_guessed(toolbox):
+    agent = make_agent(toolbox, [])
+    err = "tool_use_failed failed_generation '{\"name\": \"type_text\", \"arguments\": {\"\"}}'"
+    assert agent._recover_call(err, 1) is None
+    assert agent._recover_call("some other error", 1) is None

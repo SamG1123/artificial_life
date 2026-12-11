@@ -59,7 +59,8 @@ What it can use (`automation/tools.py`):
 | Files | `list_dir`, `read_file`, `write_file` |
 | Web | `web_search`, `fetch_url` (fast, no browser) |
 | Browser | `browser_open/search/read/click/type/press/scroll/back` (controls a real Chrome) |
-| Desktop | `list_windows`, `focus_window`, `window_controls` + `click_control` (Windows UI Automation), `type_text`, `press_keys`, `click`, `screen_read` + `click_text` (OCR), `look_at_screen` (vision model) |
+| Desktop | `list_windows`, `focus_window`, `window_controls` + `click_control` (Windows UI Automation, including dialogs, with `sequence` for several clicks), `set_text` (fill one field and check it), `scroll`, `window_action` (close/minimize/maximize/restore), `wait_for`, `drag`, `type_text`, `press_keys`, `click`, `screen_read` + `click_text` (OCR), `look_at_screen` (vision model) |
+| Office | `excel_read`, `excel_write` (cells, formulas), `word_read`, `word_write`: direct through Office's COM interface, no clicking |
 
 Safety (every action is checked before it runs):
 
@@ -68,6 +69,11 @@ Safety (every action is checked before it runs):
 - **Always blocked:** destructive commands (`rm -rf`, `Remove-Item -Recurse`, `format C:`, `shutdown`, `Stop-Process`...) and dangerous hotkeys (`Win+L`, `Alt+F4`).
 - Typing and key presses must name their target window; the agent refuses to type if it can't bring that window to the front.
 - Every tool call and its result is logged to `logs/task_agent.log`.
+- Closing a window, clicking an Exit/Quit menu item, saving over an existing Office file and replacing a Word document's text all ask first. Secrets (AWS keys, API keys, tokens, private keys) are masked in every tool result before it reaches the model.
+
+Speed: on Groq's free tier (8,000 tokens a minute) a step can wait for the quota, so a desktop task takes 1–3 minutes. Browser and Office tools are only sent to the model when the task mentions them (`enable_tools` loads them mid-task), and gpt-oss runs with low reasoning effort (`AGENT_REASONING_EFFORT=medium` for harder tasks). `AGENT_MAX_STEPS` sets the step limit (default 40).
+
+Limits: apps running as administrator (Task Manager, installers, UAC prompts) can't be controlled by a normal-privilege agent. Apps without UI Automation support (games, many canvas or Java apps) fall back to OCR and the vision model, which is slower and less exact.
 
 The full agent (`main.py`, `text_mode.py`) uses the same TaskAgent for requests like "do X on my computer"; it speaks the answer and asks permission out loud (reply yes/no). Set `AGENT_EXECUTOR=legacy` to use the old screen-clicking executor instead.
 
