@@ -21,12 +21,16 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-test.txt
+      - name: Test PCMDB's engine
+        run: cargo test --locked
+        working-directory: pcmdb/engine
+      - run: pip install ./pcmdb/engine
       - run: python -m pytest tests/unit
 
   demo-on-linux:
     # The published Docker image runs on Linux: check that the real agent starts there.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Build

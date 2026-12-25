@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 # Kinds a cue can have, most specific first. When the same label is seen
 # with two kinds, the more specific one wins.
@@ -54,6 +55,8 @@ class Trace:
     meta: dict = field(default_factory=dict)
     order: list[str] = field(default_factory=list)  # cues in the order the text named them
     sig: str | None = ""                    # hash of the words the cues don't cover (None = unknown)
+    stated: float = 0.0                     # when it was last told (0 = when created)
+    vec: Any = field(default=None, repr=False, compare=False)   # embedding of the text, if any
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +66,7 @@ class Trace:
             "accesses": self.accesses, "links": self.links,
             "prev": self.prev, "next": self.next, "merged": self.merged,
             "meta": self.meta, "order": self.order, "sig": self.sig,
+            "stated": self.stated,
         }
 
     @classmethod
@@ -78,6 +82,7 @@ class Trace:
             prev=d.get("prev"), next=d.get("next"),
             merged=int(d.get("merged", 1)), meta=d.get("meta", {}) or {},
             order=list(d.get("order", [])), sig=d.get("sig"),
+            stated=float(d.get("stated", 0.0)),
         )
 
 
@@ -95,7 +100,7 @@ class Hit:
     importance: float
     matched: list[tuple[str, float]]        # cues that supported this memory
     cues: list[str]                         # the trace's strongest cues
-    via: str = "cue"                        # "cue", "link" or "temporal"
+    via: str = "cue"                        # "cue", "meaning", "temporal" or "link"
 
     def to_dict(self) -> dict:
         return {

@@ -37,6 +37,7 @@ An always-on desktop AI agent for Windows, with each part modelled on how a livi
 git clone <repository-url>
 cd artificial_life
 pip install -r requirements.txt
+pip install ./pcmdb/engine            # the memory engine; needs Rust (https://rustup.rs)
 ```
 
 ## Automation Agent (run tasks)
@@ -114,6 +115,7 @@ $env:GROQ_AGENT_MODEL = "openai/gpt-oss-120b"   # drives run_task.py
 
 ```bash
 pip install -r requirements-test.txt   # small set, enough for the unit tests
+pip install ./pcmdb/engine             # needs Rust; its own tests: cargo test (in pcmdb/engine)
 pytest
 ```
 
@@ -123,24 +125,29 @@ Unit tests replace pyautogui with a no-op stub (see `tests/conftest.py`), so the
 
 ## Associative Memory (PCMDB)
 
-`pcmdb/` is a new kind of memory store: the **Probabilistic Cognitive Memory Database**. It doesn't store whole memories and fetch them by similarity. It stores sparse, weighted **cues** (people, things, places, feelings, times) and the links between them, then works out which memory a partial cue most likely refers to. Its research core is **PCGM** (Probabilistic Cue Graph Memory, `pcmdb/pcgm.py`). See [`pcmdb/DESIGN.md`](pcmdb/DESIGN.md) for how PCGM and PCMDB differ and for the maths.
+`pcmdb/` is a new kind of memory store: the **Probabilistic Cognitive Memory Database**. It doesn't store whole memories and fetch them by similarity. It stores sparse, weighted **cues** (people, things, places, feelings, times) and the links between them, then works out which memory a partial cue most likely refers to. Its research core is **PCGM** (Probabilistic Cue Graph Memory). It is a database of its own: the engine in `pcmdb/engine` (Rust) has its own log, snapshots and crash recovery and uses no other database. See [`pcmdb/DESIGN.md`](pcmdb/DESIGN.md) for how PCGM and PCMDB differ and for the maths.
 
-- **Recall:** cue matching (exact or fuzzy) → spreading activation → a Bayesian posterior over memories, with a "no memory matches" option, so weak cues give "I don't remember" instead of a wrong guess.
-- **Prior:** memories that are recent, used often or important are more likely (ACT-R base-level activation). Recalling a memory strengthens it.
+- **Recall:** cue matching (exact or fuzzy) → evidence per memory, shared with the memories just before and after it → a posterior with a "no memory matches" option, so weak cues give "I don't remember" instead of a wrong guess. On real conversations (LoCoMo) it finds more of the evidence than BM25: 67% against 61% in the top 10.
+- **Strength:** memories that are recent, used often or important are kept longest (ACT-R base-level activation). Recalling a memory strengthens it.
 - **Consolidation (during sleep):** links decay, near-duplicates merge, raw text older than 7 days is dropped (the memory becomes cue-only), and weak memories are forgotten.
 - **Reconstruction:** mathematical pattern completion. Every cue of the remembered event gets a probability (combining the recall posterior and the association graph) and is marked as supported or inferred.
 - **No LLM inside.** The agent's LLM is a consumer: it reads what PCMDB recalls and writes the reply.
 
 The agent stores conversations, task episodes, facts, preferences and knowledge in it, and adds what each input "reminds it of" to its decision and planning prompts. It also sends its current emotion as a cue, which gives mood-congruent recall. Set `PCMDB_ENABLED=0` to switch it off.
 
+The engine has to be built once, which needs [Rust](https://rustup.rs) (the Docker images do this themselves). Without it the agent runs with PCMDB switched off.
+
 Try it with the MQL (Memory Query Language) shell:
 
 ```bash
+pip install ./pcmdb/engine                          # build the engine; again after changing it
 python -m pcmdb                                     # shell on the agent's memory
 python -m pcmdb STORE Priya is a doctor in Mumbai IMPORTANCE 0.9
 python -m pcmdb RECALL doctor in mumbay RECONSTRUCT  # typo-tolerant, partial cues
 python -m pcmdb PREDICT making coffee
 python -m pcmdb.bench                               # benchmark vs vector retrieval
+python -m pcmdb.bench_locomo locomo10.json          # benchmark on real conversations
+python -m pcmdb.server --root stores --add-key ann  # HTTP server with a store per user
 ```
 
 Operations: `STORE`, `RECALL`, `ASSOCIATE`, `CONSOLIDATE`, `FORGET`, `PREDICT`, plus `GET` and `STATS`. In `text_mode.py`, `/recall <cues>` and `/mql <query>` do the same while the agent runs. Only one process can write to a store, so the shell opens it read-only while the agent is running.

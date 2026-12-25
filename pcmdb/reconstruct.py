@@ -1,6 +1,6 @@
 """Memory reconstruction, with no LLM.
 
-Reconstruction is pattern completion over the cue graph (``CueGraph.complete``):
+Reconstruction is pattern completion over the cue graph (PCGM):
 each cue gets the probability that it belonged to the remembered event.
 This module turns that into a readable result:
 
@@ -63,14 +63,14 @@ def describe(cues: list[tuple[str, str, float, str]]) -> str:
     return ("A memory " + ", ".join(parts) + ".") if parts else ""
 
 
-def reconstruct(result: RecallResult, graph, min_probability: float = 0.15) -> dict:
+def reconstruct(result: RecallResult, completed: list[tuple[str, str, float, str]]) -> dict:
+    """*completed* lists (label, kind, probability, status), most likely first."""
     cue_hits = [h for h in result.hits if h.via == "cue"]
     if not cue_hits or result.null_probability > 0.6:
         return {"memory": "", "confidence": 0.0 if not cue_hits else round(cue_hits[0].probability, 3),
                 "cues": [], "supported": [], "inferred": [], "source": "pcgm",
                 "note": "No stored memory matches these cues well enough."}
 
-    completed = graph.complete(result, min_probability)
     known = [c for c in completed if c[3] != "inferred"]
     inferred = [c for c in completed if c[3] == "inferred"]
     top = cue_hits[0]

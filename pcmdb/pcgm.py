@@ -4,8 +4,10 @@ Pure in-memory algorithms, with no I/O, locking or LLM calls:
 
 * memories (traces) are sparse sets of weighted cues
 * cues are linked by Hebbian co-occurrence weights
-* recall = cue matching -> spreading activation -> Bayesian posterior
-  over traces, with a "no memory" null hypothesis
+* recall = cue matching -> evidence per trace, shared along time links ->
+  posterior over traces, with a "no memory" null hypothesis
+* spreading activation finds related cues, for recall when no cue matches
+  directly, for pattern completion and for prediction
 * prediction = recall + temporal successors + anticipated cues
 
 See DESIGN.md for the maths.
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
@@ -30,25 +33,24 @@ class PCGMParams:
     fuzzy_threshold: float = 0.70 # min cosine for a fuzzy cue match
     fuzzy_top: int = 3            # fuzzy matches per query cue
     min_fuzzy_len: int = 4        # shorter query cues must match exactly
-    alpha: float = 0.8            # Jelinek-Mercer smoothing weight
-    prior_weight: float = 0.6     # weight of base-level activation in the prior
-    importance_weight: float = 1.5
-    decay_d: float = 0.5          # ACT-R base-level decay
-    null_score: float = 1.5       # log-score of "no memory matches"
+    length_norm: float = 0.2      # BM25 b
+    saturation: float = 0.6       # BM25 k1
+    share_forward: float = 0.3    # evidence passed on to the memory just after
+    share_back: float = 0.1       # ... and to the one just before
+    spread_weight: float = 0.3    # evidence from cues reached only by association
+    vector_weight: float = 5.0    # evidence per unit of text similarity (semantic embedders)
+    importance_weight: float = 0.5
+    recency_weight: float = 0.05  # breaks ties towards what was told last
+    decay_d: float = 0.5          # ACT-R base-level decay (strength, for forgetting)
+    # Logistic models of P(some memory matches), fitted on LoCoMo (see DESIGN.md):
+    # (bias, weight of cue coverage) and (bias, coverage, text similarity).
+    match_cues_model: tuple[float, float] = (-3.3, 8.0)
+    match_text_model: tuple[float, float, float] = (-7.9, 5.8, 10.0)
+    pool: int = 50                # traces that share the posterior
     temperature: float = 1.0
     hebbian_lr: float = 0.2
     max_pair_cues: int = 12       # only the strongest cues of a trace get linked
     context_weight: float = 0.3   # activation given to context cues (mood, time)
-
-
-@dataclass
-class Changes:
-    """What changed since the last save, so PCMDB can log just that."""
-    traces: dict[str, None] = field(default_factory=dict)   # changed, added or removed, in order
-    cues: set[str] = field(default_factory=set)
-    new_cues: set[str] = field(default_factory=set)     # subset of cues: vector is new too
-    pairs: set[tuple[str, str]] = field(default_factory=set)
-    full: bool = False                                  # too broad to list
 
 
 class CueGraph:
@@ -62,22 +64,14 @@ class CueGraph:
         self.vectors: dict[str, np.ndarray] = {}
         self._matrix_labels: list[str] = []
         self._matrix: np.ndarray | None = None      # may have spare rows at the end
-        self.vectors_rev = 0                        # changes whenever the vectors do
         self._total_cue_entries = 0
         self._scores = ScoreIndex()
-        self.changes: Changes | None = None         # set by PCMDB when it persists
 
     def changed(self, *trace_ids: str) -> None:
         """Call after editing a trace's fields (other than its cues) directly."""
         for tid in trace_ids:
             if tid in self.traces:
                 self._scores.sync(self.traces[tid])
-        if self.changes is not None:
-            self.changes.traces.update(dict.fromkeys(trace_ids))
-
-    def _changed_broadly(self) -> None:
-        if self.changes is not None:
-            self.changes.full = True
 
     # ── building the graph ────────────────────────────────────────
 
@@ -90,16 +84,11 @@ class CueGraph:
             if self.embedder is not None and label not in self.vectors:
                 vec = np.asarray(self.embedder.encode(label), dtype=np.float32)
                 self.vectors[label] = vec
-                self.vectors_rev += 1
                 self._append_vector(label, vec)
-            if self.changes is not None:
-                self.changes.new_cues.add(label)
         else:
             cue.last_seen = max(cue.last_seen, now)
             if kind_rank(kind) < kind_rank(cue.kind):
                 cue.kind = kind
-        if self.changes is not None:
-            self.changes.cues.add(label)
         return cue
 
     def add_trace(self, trace: Trace, kinds: dict[str, str], now: float) -> None:
@@ -138,8 +127,8 @@ class CueGraph:
         return trace
 
     def remove_cue(self, label: str) -> None:
-        self._changed_broadly()
         self._scores.drop_postings(label)
+        self.changed(*self.index.get(label, ()))
         for tid in list(self.index.get(label, ())):
             trace = self.traces.get(tid)
             if trace and label in trace.cues:
@@ -152,7 +141,6 @@ class CueGraph:
         for other in self.assoc.pop(label, {}):
             self.assoc.get(other, {}).pop(label, None)
         if self.vectors.pop(label, None) is not None:
-            self.vectors_rev += 1
             self._matrix = None
 
     def hebbian(self, cues: dict[str, float], lr: float | None = None) -> None:
@@ -165,8 +153,6 @@ class CueGraph:
             for b, sb in top[i + 1:]:
                 w = self.assoc.get(a, {}).get(b, 0.0)
                 w += lr * sa * sb * (1.0 - w)
-                if self.changes is not None:
-                    self.changes.pairs.add((a, b))
                 self.assoc.setdefault(a, {})[b] = w
                 self.assoc.setdefault(b, {})[a] = w
 
@@ -174,8 +160,6 @@ class CueGraph:
         w = max(self.assoc.get(a, {}).get(b, 0.0), min(0.99, max(0.0, weight)))
         self.assoc.setdefault(a, {})[b] = w
         self.assoc.setdefault(b, {})[a] = w
-        if self.changes is not None:
-            self.changes.pairs.add((a, b))
 
     def rebuild_stats(self) -> None:
         """Recompute df, the index and counters from the traces (after load)."""
@@ -194,6 +178,8 @@ class CueGraph:
         self._scores = ScoreIndex()
         for trace in self.traces.values():
             self._scores.add(trace)
+        for trace in self.traces.values():      # again, now that every link has a slot
+            self._scores.sync(trace)
 
     # ── recall ────────────────────────────────────────────────────
 
@@ -214,6 +200,12 @@ class CueGraph:
         if self._matrix is None:
             return [], None
         return self._matrix_labels, self._matrix[: len(self._matrix_labels)]
+
+    def information(self, label: str) -> float:
+        """How much a cue tells: high for rare cues, highest for unknown ones (BM25 idf)."""
+        n = len(self.traces)
+        df = self.cues[label].df if label in self.cues else 0
+        return math.log(1.0 + (n - df + 0.5) / (df + 0.5))
 
     def match_cues(self, query: dict[str, float]) -> dict[str, float]:
         """Map query cues onto stored cues: exact first, then fuzzy."""
@@ -281,37 +273,46 @@ class CueGraph:
             total += hours ** (-self.params.decay_d)
         return math.log(total) if total > 0 else -10.0
 
-    def prior(self, trace: Trace, now: float) -> float:
-        p = self.params
-        return (p.prior_weight * self.base_level(trace, now)
-                + p.importance_weight * (trace.importance - 0.5)
+    def strength(self, trace: Trace, now: float) -> float:
+        """How well a memory is kept: recent, often used and important ones last.
+
+        This decides what is forgotten, not what is recalled: being recalled
+        often doesn't make a memory the right answer to a different question.
+        """
+        return (0.6 * self.base_level(trace, now) + 1.5 * (trace.importance - 0.5)
                 + 0.3 * math.log(max(1, trace.merged)))
 
-    def score_traces(self, activation: dict[str, float], now: float,
-                     within: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """Log posterior (unnormalised) of every trace holding an active cue.
+    def weakest(self, count: int, now: float, protect: float = 0.8) -> list[str]:
+        """The *count* weakest traces, important ones last."""
+        slots = np.fromiter(self._scores.slot.values(), dtype=np.int64)
+        strength = self._scores.strength(slots, now, self.params)
+        strength += 5.0 * (self._scores._importance[slots] >= protect)
+        return [self._scores.ids[s] for s in slots[np.argsort(strength, kind="stable")[:count]]]
 
-        Returns trace slots and their scores, best first. *within* limits the
-        result to those slots.
+    def score_traces(self, activation: dict[str, float], context: dict[str, float], now: float,
+                     vector: np.ndarray | None = None
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Scores of all traces with any evidence.
+
+        Returns their slots and scores, then for every slot the information in
+        the matched cues and the text similarity (None without text vectors).
         """
-        if not self.traces or not activation:
-            return np.empty(0, dtype=np.int64), np.empty(0)
-        p = self.params
-        lam = p.alpha / (1.0 - p.alpha)
-        n = len(self.traces)
-        avg_len = max(1.0, self._total_cue_entries / n)
-        weights = []
-        for c, a in activation.items():
-            df = self.cues[c].df if c in self.cues else 0
-            p_c = (df + 0.5) / (n + 1.0) / avg_len
-            weights.append((c, a, lam / p_c))
-        slots, ll = self._scores.log_likelihood(weights, self.index, self.traces)
-        if within is not None:
-            keep = np.isin(slots, within)
-            slots, ll = slots[keep], ll[keep]
-        scores = ll + self._scores.prior(slots, now, p)
-        best = np.argsort(-scores, kind="stable")
-        return slots[best], scores[best]
+        p, index = self.params, self._scores
+        mean = max(1.0, self._total_cue_entries / max(1, len(self.traces)))
+        weights = [(c, a * self.information(c)) for c, a in activation.items()]
+        scores, matched = index.evidence(weights, self.index, mean, p)
+        similar = index.similarity(vector)
+        if p.share_forward or p.share_back:
+            scores = index.share_with_neighbours(scores, p.share_forward, p.share_back)
+        if similar is not None:
+            scores = scores + p.vector_weight * similar
+        slots = np.flatnonzero(scores > 0)
+        if len(slots) and context:
+            # Context (mood, negation) only re-ranks memories that match anyway.
+            extra, _ = index.evidence([(c, a * p.context_weight * self.information(c))
+                                       for c, a in context.items()], self.index, mean, p)
+            scores = scores + extra
+        return slots, scores[slots] + index.prior(slots, now, p), matched, similar
 
     def _hit(self, tid: str, prob: float, score: float, matched, via: str = "cue") -> Hit:
         t = self.traces[tid]
@@ -320,40 +321,57 @@ class CueGraph:
                    list(matched)[:8], [c for c, _ in top], via)
 
     def recall(self, query: dict[str, float], now: float, limit: int = 5,
-               context: dict[str, float] | None = None, expand: bool = True) -> RecallResult:
+               context: dict[str, float] | None = None, expand: bool = True,
+               vector: np.ndarray | None = None,
+               accept: Callable[[Trace], bool] | None = None) -> RecallResult:
+        """Posterior over memories. *vector* embeds the query text; *accept*
+        limits recall to some traces (metadata filters)."""
         p = self.params
         if query:
             # The strongest query cue counts fully; the others keep their ratio.
             top = max(query.values()) or 1.0
             query = {c: v / top for c, v in query.items()}
-        a0 = self.match_cues(query)
-        act = self.spread(a0)
-        slots, scores = self.score_traces(act, now)
-        temp = max(1e-6, p.temperature)
-        p_null = 1.0
-        if len(slots):
-            # Whether anything matches is decided by the query alone.
-            top_score = max(float(scores[0]), p.null_score)
-            z_null = math.exp((p.null_score - top_score) / temp)
-            p_null = z_null / (z_null + float(np.exp((scores - top_score) / temp).sum()))
-        if len(slots) and context:
-            # Context (mood, negation) only re-ranks the memories that did match.
-            for c, a in self.match_cues(context).items():
-                a0[c] = max(a0.get(c, 0.0), a * p.context_weight)
-            act = self.spread(a0)
-            slots, scores = self.score_traces(act, now, within=slots)
+        direct = self.match_cues(query)
+        act = self.spread(direct)
         activated = sorted(act.items(), key=lambda kv: kv[1], reverse=True)
+        used = direct
+        if not any(self.index.get(c) for c in direct):
+            # Nothing holds the cues themselves: follow their associations.
+            used = {c: a * p.spread_weight for c, a in act.items()}
+        ctx = self.match_cues(context) if context else {}
+        slots, scores, matched, similar = self.score_traces(used, ctx, now, vector)
+
+        # The best few share the posterior.
+        size, ids = max(p.pool, limit), self._scores.ids
+        if accept is not None:
+            order = np.argsort(-scores, kind="stable")
+            keep = []
+            for i in order.tolist():
+                if accept(self.traces[ids[slots[i]]]):
+                    keep.append(i)
+                    if len(keep) == size:
+                        break
+            order = np.array(keep, dtype=np.int64)
+        elif len(scores) > size:
+            order = np.argpartition(-scores, size)[:size]
+            order = order[np.argsort(-scores[order], kind="stable")]
+        else:
+            order = np.argsort(-scores, kind="stable")
+        slots, scores = slots[order], scores[order]
         if not len(slots):
             return RecallResult(query, activated[:20], [], 1.0)
 
-        weights = np.exp((scores - scores[0]) / temp)
-        probs = weights * ((1.0 - p_null) / weights.sum())
+        p_match = self._match_probability(query, float(matched[slots].max()),
+                                          None if similar is None else float(similar[slots].max()))
+        weights = np.exp((scores - scores[0]) / max(1e-6, p.temperature))
+        probs = weights * (p_match / weights.sum())
         hits = []
         for slot, prob, score in zip(slots[:limit].tolist(), probs[:limit].tolist(),
                                      scores[:limit].tolist()):
-            tid = self._scores.ids[slot]
-            cues = self.traces[tid].cues
-            hits.append(self._hit(tid, prob, score, [(c, a) for c, a in activated if cues.get(c)]))
+            cues = self.traces[ids[slot]].cues
+            own = [(c, a) for c, a in activated if c in cues and c in used]
+            via = "cue" if own else "temporal" if similar is None or similar[slot] < 0.3 else "meaning"
+            hits.append(self._hit(ids[slot], prob, score, own, via))
 
         if expand:
             seen = {h.id for h in hits}
@@ -363,21 +381,37 @@ class CueGraph:
                     continue
                 t = self.traces[h.id]
                 neighbours = [(oid, w, "link") for oid, w in t.links.items()]
-                neighbours += [(oid, 0.4, "temporal") for oid in (t.prev, t.next) if oid]
                 for oid, w, via in neighbours:
-                    if oid in seen or oid not in self.traces:
+                    if (oid in seen or oid not in self.traces
+                            or (accept is not None and not accept(self.traces[oid]))):
                         continue
                     prob = h.probability * w * 0.5
                     if oid not in extra or prob > extra[oid].probability:
                         extra[oid] = self._hit(oid, prob, 0.0, [], via)
             hits += sorted(extra.values(), key=lambda x: x.probability, reverse=True)[: max(1, limit // 2)]
 
-        return RecallResult(query, activated[:20], hits, p_null)
+        return RecallResult(query, activated[:20], hits, 1.0 - p_match)
+
+    def _match_probability(self, query: dict[str, float], matched: float,
+                           similar: float | None) -> float:
+        """P(some memory matches): how much of the query's information the best
+        memory accounts for. A share, so it doesn't drift as the store grows."""
+        p = self.params
+        total = sum(a * self.information(c) for c, a in query.items())
+        coverage = min(1.0, matched / total) if total > 0 else 0.0
+        if similar is None:
+            bias, weight = p.match_cues_model
+            x = bias + weight * coverage
+        else:
+            bias, weight, text_weight = p.match_text_model
+            x = bias + weight * coverage + text_weight * similar
+        return 1.0 / (1.0 + math.exp(-x))
 
     def predict(self, query: dict[str, float], now: float, limit: int = 5,
-                context: dict[str, float] | None = None) -> dict:
+                context: dict[str, float] | None = None,
+                vector: np.ndarray | None = None) -> dict:
         """What is likely to become relevant next, given the current cues."""
-        result = self.recall(query, now, limit=5, context=context, expand=False)
+        result = self.recall(query, now, limit=5, context=context, expand=False, vector=vector)
         scores: dict[str, float] = {}
         for h in result.hits:
             succ, depth = self.traces[h.id].next, 1
@@ -416,7 +450,7 @@ class CueGraph:
         Returns (label, kind, probability, status). Status is "cue" (given in
         the query), "supported" (in the top trace) or "inferred" (anything else).
         """
-        cue_hits = [h for h in result.hits if h.via == "cue" and h.id in self.traces]
+        cue_hits = [h for h in result.hits if h.via != "link" and h.id in self.traces]
         if not cue_hits:
             return []
         matched = max(1e-9, 1.0 - result.null_probability)
@@ -445,7 +479,8 @@ class CueGraph:
 
     def decay_associations(self, factor: float, prune_below: float = 0.02) -> int:
         pruned = 0
-        self._changed_broadly()
+        if factor >= 1.0:
+            return 0
         for a in list(self.assoc):
             row = self.assoc[a]
             for b in list(row):
@@ -482,21 +517,29 @@ class CueGraph:
         return all(label in rest for label in short)
 
     def near_duplicates(self, threshold: float, max_pairs: int = 200) -> list[tuple[str, str, float]]:
-        pairs, seen = [], set()
+        # The same statement has the same signature, so only compare within those.
+        groups: dict[str, set[str]] = {}
         for tid, trace in self.traces.items():
-            if not trace.cues:
+            if trace.cues and trace.sig is not None:
+                groups.setdefault(trace.sig, set()).add(tid)
+        pairs, seen = [], set()
+        for group in groups.values():
+            if len(group) < 2:
                 continue
-            anchor = max(trace.cues, key=lambda c: trace.cues[c] / (1 + self.cues[c].df)
-                         if c in self.cues else 0)
-            for oid in self.index.get(anchor, ()):
-                if oid == tid or (oid, tid) in seen or oid not in self.traces:
-                    continue
-                seen.add((tid, oid))
-                sim = self.similarity(trace, self.traces[oid])
-                if sim >= threshold and self.same_statement(trace, self.traces[oid]):
-                    pairs.append((tid, oid, sim))
-                    if len(pairs) >= max_pairs:
-                        return pairs
+            for tid in group:
+                trace = self.traces[tid]
+                anchor = max(trace.cues, key=lambda c: trace.cues[c] / (1 + self.cues[c].df))
+                for oid in group & self.index.get(anchor, set()):
+                    if oid == tid or (oid, tid) in seen:
+                        continue
+                    seen.add((tid, oid))
+                    other = self.traces[oid]
+                    if self.same_statement(trace, other):
+                        sim = self.similarity(trace, other)
+                        if sim >= threshold:
+                            pairs.append((tid, oid, sim))
+                            if len(pairs) >= max_pairs:
+                                return pairs
         return pairs
 
     def merge(self, keep_id: str, drop_id: str, now: float) -> None:
@@ -512,6 +555,9 @@ class CueGraph:
             keep.gist = drop.gist
         if keep.raw is None and drop.raw:
             keep.raw = drop.raw
+        if keep.vec is None:
+            keep.vec = drop.vec
+        keep.stated = max(keep.stated or keep.created, drop.stated or drop.created)
         if len(drop.order) > len(keep.order):
             keep.order = list(drop.order)
         self.remove_trace(drop_id)
@@ -529,5 +575,4 @@ class CueGraph:
             if oid != keep_id and oid in self.traces:
                 keep.links[oid] = max(keep.links.get(oid, 0.0), w)
                 self.traces[oid].links[keep_id] = keep.links[oid]
-        self._scores.sync(keep)
-        self._changed_broadly()
+        self.changed(keep_id, *links)

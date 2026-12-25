@@ -12,8 +12,9 @@ import json
 import os
 import sys
 
+from pcmdb_engine import PCMDBLocked, PCMDBReadOnly
+
 from .db import PCMDB
-from .lock import PCMDBLocked, PCMDBReadOnly
 from .mql import MQLError, execute
 
 DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

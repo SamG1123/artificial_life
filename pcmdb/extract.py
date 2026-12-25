@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+import unicodedata
 
 STOPWORDS = frozenset("""
 a about above after again against all also am an and any are aren as at be because been
@@ -43,9 +44,16 @@ EMOTIONS = {
 POSITIVE = {"joy", "surprise"}
 NEGATIVE = {"sadness", "anger", "fear", "fatigue", "boredom"}
 
-_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_'\-]*|\d+(?:[.:/]\d+)*")
+# Python's \w leaves out combining marks, which Hindi, Arabic, Thai... words need.
+_MARKS = "".join(re.escape(chr(c)) for c in range(0x300, 0x10000)
+                 if unicodedata.category(chr(c)) in ("Mn", "Mc"))
+_TOKEN = re.compile(rf"[^\W\d_][\w{_MARKS}'\-]*|\d+(?:[.:/]\d+)*")
+# Scripts written without spaces: Thai, Lao, Burmese, Khmer, Japanese, Chinese.
+_UNSPACED = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_RUNS = re.compile(f"[{_UNSPACED}]+|[^{_UNSPACED}]+")
+_HAS_UNSPACED = re.compile(f"[{_UNSPACED}]")
 _ARTIFACT = re.compile(r"(?:https?://\S+)|(?:[A-Za-z]:\\[^\s\"']+)|(?:[\w\-]+\.(?:py|md|txt|json|csv|pdf|docx|xlsx|pptx|exe|html|js|ts|png|jpg)\b)")
-_WORD = re.compile(r"[^\W_]+")
+_WORD = re.compile(rf"(?:[^\W_]|[{_MARKS}])+")
 _QUOTED = re.compile(r"[\"“]([^\"”]{2,60})[\"”]")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
@@ -53,7 +61,9 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 # "not" is a cue of its own, so "allergic" and "not allergic" stay different.
 NEGATION = "not"
 NEGATIONS = frozenset("""not no never none nobody nothing neither nor cannot without
-dont didnt doesnt isnt wasnt cant wont""".split())
+dont didnt doesnt isnt wasnt cant wont
+nicht kein keine nie pas jamais non não nunca não niet не нет никогда ні nie
+नहीं मत لا ليس لم لن לא 不 没 沒 無""".split())
 
 # Words that can be added or left out without changing what a sentence says.
 FILLER = frozenset("""a an the again also just please really very so ok okay now still
@@ -67,6 +77,41 @@ def is_negation(token: str) -> bool:
 
 TIME_WORDS = frozenset("""morning afternoon evening night tonight yesterday tomorrow
 monday tuesday wednesday thursday friday saturday sunday weekend""".split())
+
+
+def clean_text(text) -> str:
+    """Text that can always be written as UTF-8: split emoji halves are joined,
+    stray ones replaced."""
+    text = str(text or "")
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def tokenize(text: str) -> list[str]:
+    """Words and numbers. Runs of unspaced scripts become overlapping pairs of
+    characters, the usual way to index them without a dictionary."""
+    out: list[str] = []
+    for tok in _TOKEN.findall(text):
+        if tok.isascii() or not _HAS_UNSPACED.search(tok):
+            out.append(tok)
+            continue
+        for run in _RUNS.findall(tok):
+            if _HAS_UNSPACED.match(run) and len(run) > 2:
+                out += [run[i:i + 2] for i in range(len(run) - 1)]
+            else:
+                out.append(run)
+    return out
+
+
+def _prepare(text: str) -> str:
+    return unicodedata.normalize("NFC", clean_text(text)).replace("\u2019", "'")
+
+
+def _too_short(label: str) -> bool:
+    return len(label) < 3 and label.isascii()       # "巴黎" and "дом" are full words
 
 
 def _undouble(w: str) -> str:
@@ -98,7 +143,7 @@ def stem(word: str) -> str:
 
 
 def normalize_label(text: str) -> str:
-    return " ".join(stem(t) for t in text.lower().split() if t)
+    return " ".join(stem(t) for t in _prepare(text).lower().split() if t)
 
 
 def statement_shape(text: str, cues: dict[str, float], tags: list[str] | None = None
@@ -114,7 +159,7 @@ def statement_shape(text: str, cues: dict[str, float], tags: list[str] | None = 
     order: list[str] = []
     rest: list[str] = []
     seen: set[str] = set()
-    for tok in _TOKEN.findall((text or "").replace("\u2019", "'")):
+    for tok in tokenize(_prepare(text)):
         low = tok.lower()
         if is_negation(low):
             rest.append(NEGATION)
@@ -133,7 +178,10 @@ def statement_shape(text: str, cues: dict[str, float], tags: list[str] | None = 
 
 def mentions(text: str, phrase: str) -> bool:
     """True if *text* contains *phrase* as whole words, ignoring word endings."""
-    words, target = _WORD.findall((text or "").lower()), _WORD.findall(phrase.lower())
+    text, phrase = _prepare(text).lower(), _prepare(phrase).lower().strip()
+    if _HAS_UNSPACED.search(phrase):
+        return phrase in text
+    words, target = _WORD.findall(text), _WORD.findall(phrase)
     if not target:
         return False
     n = len(target)
@@ -166,19 +214,19 @@ def time_cues(ts: float) -> dict[str, tuple[str, float]]:
 class CueExtractor:
     """Heuristic extractor. Returns ``{label: (kind, salience)}``."""
 
-    def __init__(self, max_cues: int = 16):
+    def __init__(self, max_cues: int = 64):
         self.max_cues = max_cues
 
     def __call__(self, text: str) -> dict[str, tuple[str, float]]:
         return self.extract(text)
 
     def extract(self, text: str) -> dict[str, tuple[str, float]]:
-        text = (text or "").replace("\u2019", "'")
+        text = _prepare(text)
         cues: dict[str, tuple[str, float]] = {}
 
         def add(label: str, kind: str, sal: float) -> None:
             label = label.strip()
-            if not label or (len(label) < 2 and kind != "number"):
+            if not label or (len(label) < 2 and label.isascii() and kind != "number"):
                 return
             old = cues.get(label)
             if old is None or sal > old[1]:
@@ -195,7 +243,7 @@ class CueExtractor:
 
         # Capitalised runs are likely names ("Visual Studio Code", "Alice").
         for sentence in _SENTENCE_END.split(consumed):
-            tokens = _TOKEN.findall(sentence)
+            tokens = tokenize(sentence)
             run: list[str] = []
             def capital(j: int) -> bool:
                 return (0 <= j < len(tokens) and tokens[j][:1].isupper()
@@ -220,7 +268,7 @@ class CueExtractor:
                                 add(stem(part), "entity", 0.5)
                     run = []
 
-        for tok in _TOKEN.findall(consumed):
+        for tok in tokenize(consumed):
             low = tok.lower()
             if is_negation(low):
                 cues[NEGATION] = ("negation", 0.4)
@@ -231,10 +279,10 @@ class CueExtractor:
             if tok[0].isdigit():
                 add(low, "number", 0.4)
                 continue
-            if low in STOPWORDS or len(low) < 3:
+            if low in STOPWORDS or _too_short(low):
                 continue
             label = stem(low)
-            if label in STOPWORDS or len(label) < 3:
+            if label in STOPWORDS or _too_short(label):
                 continue
             if label in TIME_WORDS:
                 add(label, "time", 0.5)

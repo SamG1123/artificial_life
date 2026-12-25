@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pcmdb-engine"
+version = "0.1.0"
+description = "Storage engine and memory graph of PCMDB"
+requires-python = ">=3.10"
+
+[tool.maturin]
+features = ["python", "pyo3/extension-module"]

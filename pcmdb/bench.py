@@ -119,7 +119,7 @@ def run(n_mem: int = 300, n_q: int = 300, seed: int = 7) -> dict:
                                   db.recall(q, limit=5, now=now, reinforce=False, as_dict=False).hits
                                   if h.via == "cue"], queries)
         res["ms/query"] = (time.perf_counter() - start) * 1000 / len(queries)
-        res["stored text chars"] = sum(len(t.raw or "") + len(t.gist) for t in db.graph.traces.values())
+        res["stored text chars"] = sum(len(t["raw"] or "") + len(t["gist"]) for t in map(db.get, db.ids()))
         results[label] = res
     return {"memories": n_mem, "queries": len(queries), "results": results}
 
