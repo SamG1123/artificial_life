@@ -58,6 +58,8 @@ def describe(cues: list[tuple[str, str, float, str]]) -> str:
         parts.append("feeling " + _join(by_kind["emotion"][:2]))
     if by_kind.get("time"):
         parts.append("on a " + " ".join(by_kind["time"][:2]))
+    if by_kind.get("negation"):
+        parts.append("with something negated")
     return ("A memory " + ", ".join(parts) + ".") if parts else ""
 
 

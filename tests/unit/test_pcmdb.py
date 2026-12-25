@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from pcmdb import PCMDB, MQLError, mql
+from pcmdb import PCMDB, MQLError, PCMDBLocked, PCMDBReadOnly, mql
 from pcmdb.extract import CueExtractor, stem
 
 DAY = 86400.0
@@ -264,7 +264,7 @@ def test_persistence_round_trip(tmp_path):
     d = PCMDB(str(tmp_path))
     mid = d.store("Priya lives in Mumbai and works as a doctor.", now=T0)
     d.associate("mumbai", "india", 0.8)
-    d.flush()
+    d.close()
     d2 = PCMDB(str(tmp_path))
     assert d2.stats()["traces"] == 1
     assert top(d2.recall("doctor Mumbai", now=T0 + DAY))["id"] == mid
@@ -306,6 +306,174 @@ def test_mql_errors(db):
     for bad in ["", "DANCE", 'RECALL "x" LIMIT', 'STORE "x" IMPORTANCE high', "FORGET WHERE AGE > 3"]:
         with pytest.raises(MQLError):
             mql(db, bad)
+
+
+# ── statements that share cues but say different things ──────────
+
+DIFFERENT = [
+    ("I am allergic to peanuts", "I am not allergic to peanuts"),
+    ("I am allergic to peanuts", "I\u2019m allergic to peanuts, aren't I? No, I don't think so"),
+    ("The meeting room is 4", "The meeting room is 7"),
+    ("Alice owes Bob money", "Bob owes Alice money"),
+    ("My friend Alice owes Bob money", "My friend Bob owes Alice money"),
+    ("Flew from Paris to London", "Flew to Paris from London"),
+]
+LONG = ("Quarterly planning workshop covered budget hiring roadmap marketing logistics "
+        "warehouse suppliers insurance training catering parking security cleaning {}")
+
+
+@pytest.mark.parametrize("a, b", DIFFERENT + [(LONG.format("zebra"), LONG.format("walrus"))])
+@pytest.mark.parametrize("gap", [5, DAY])
+def test_different_statements_are_never_merged(a, b, gap):
+    d = PCMDB(None)
+    ids = {d.store(a, now=T0, add_time_cues=False), d.store(b, now=T0 + gap, add_time_cues=False)}
+    assert len(ids) == 2
+    assert d.consolidate(now=T0 + 2 * DAY)["merged"] == 0
+    assert {d.get(i)["raw"] for i in ids} == {a, b}
+
+
+def test_negation_is_a_cue_but_does_not_match_on_its_own():
+    d = PCMDB(None)
+    d.store("I am not allergic to peanuts", now=T0)
+    assert d.get(next(iter(d.graph.traces)))["cues"]["not"] > 0
+    assert d.recall("why not", now=T0 + 60)["hits"] == []
+    assert d.store("no, not now", now=T0) is None
+
+
+# ── mood ─────────────────────────────────────────────────────────
+
+def test_mood_alone_does_not_trigger_a_recall():
+    d = PCMDB(None)
+    mid = d.store("I am happy with the garden", now=T0)
+    joy = {"emotion": "joy"}
+    for query in ("xylophone", "how are you?"):
+        r = d.recall(query, now=T0 + 60, context=joy)
+        assert r["hits"] == [] and r["null_probability"] == 1.0
+        assert d.context_text(query, now=T0 + 60, context=joy) == ""
+    assert top(d.recall("", now=T0 + 60, context=joy))["id"] == mid
+
+
+def test_mood_leaves_the_null_probability_alone(db):
+    plain = db.recall("Alice", now=T0 + DAY, limit=10, reinforce=False)
+    moody = db.recall("Alice", now=T0 + DAY, limit=10, reinforce=False, context={"emotion": "joy"})
+    assert moody["null_probability"] == plain["null_probability"]
+    total = sum(h["probability"] for h in moody["hits"] if h["via"] == "cue")
+    assert total + moody["null_probability"] == pytest.approx(1.0, abs=1e-3)
+
+
+# ── forgetting everything about something ────────────────────────
+
+def test_forget_cue_finds_words_beyond_the_cue_limit():
+    d = PCMDB(None)
+    mid = d.store(LONG.format("zebra"), now=T0)
+    assert "zebra" not in d.get(mid)["cues"]
+    assert d.forget_cue("zebra") == 1
+    assert d.get(mid) is None
+
+
+def test_forget_cue_can_keep_memories_without_the_name():
+    d = PCMDB(None)
+    mid = d.store("Dinner with Alice in Rome", now=T0, meta={"who": "Alice", "n": 1})
+    assert d.forget_cue("alice", drop_traces=False) == 1
+    assert "alice" not in str(d.get(mid)).lower()
+    assert "rome" in d.get(mid)["cues"] and d.get(mid)["meta"] == {"n": 1}
+
+
+def test_forget_cue_ignores_stopwords_and_partial_words(db):
+    assert db.forget_cue("the") == db.forget_cue("not") == db.forget_cue("ali") == 0
+    assert db.stats()["traces"] == len(MEMORIES)
+
+
+def test_forgotten_memories_leave_the_files(tmp_path):
+    with PCMDB(str(tmp_path)) as d:
+        d.store("Alice likes pizza", now=T0)
+    with PCMDB(str(tmp_path)) as d:                 # this start writes the backup
+        assert (tmp_path / "pcmdb.json.bak").exists()
+        d.forget_cue("alice")
+        for f in tmp_path.glob("pcmdb.json*"):
+            assert "alice" not in f.read_text(encoding="utf-8").lower()
+
+
+# ── damaged files, locking, odd metadata ─────────────────────────
+
+@pytest.mark.parametrize("damage", [lambda b: b[: len(b) // 2], lambda b: b"[]", lambda b: b"\xff\xfe"])
+def test_damaged_store_is_kept_and_backup_restored(tmp_path, damage):
+    with PCMDB(str(tmp_path)) as d:
+        d.store("Alice likes pizza", now=T0)
+    PCMDB(str(tmp_path)).close()                    # a good start makes the backup
+    main = tmp_path / "pcmdb.json"
+    bad = damage(main.read_bytes())
+    main.write_bytes(bad)
+    with PCMDB(str(tmp_path)) as d:
+        assert d.stats()["traces"] == 1
+        d.store("Bob plays chess", now=T0 + DAY)
+    assert [f.read_bytes() for f in tmp_path.glob("*.corrupt-*")] == [bad]
+    with PCMDB(str(tmp_path)) as d:
+        assert d.stats()["traces"] == 2
+
+
+def test_damaged_store_without_backup_is_not_overwritten(tmp_path):
+    (tmp_path / "pcmdb.json").write_text("{broken")
+    with PCMDB(str(tmp_path)) as d:
+        d.store("Bob plays chess", now=T0)
+    assert [f.read_text() for f in tmp_path.glob("*.corrupt-*")] == ["{broken"]
+
+
+def test_unreadable_store_raises_instead_of_starting_empty(tmp_path, monkeypatch):
+    with PCMDB(str(tmp_path)) as d:
+        d.store("Alice likes pizza", now=T0)
+
+    def deny(path):
+        raise PermissionError(path)
+    with monkeypatch.context() as m:
+        m.setattr("pcmdb.db._read_doc", deny)
+        with pytest.raises(PermissionError):
+            PCMDB(str(tmp_path))
+    with PCMDB(str(tmp_path)) as d:                 # and the lock was released
+        assert d.stats()["traces"] == 1
+
+
+def test_only_one_writer_per_store(tmp_path):
+    d = PCMDB(str(tmp_path))
+    d.store("Alice likes pizza", now=T0)
+    d.flush()
+    with pytest.raises(PCMDBLocked):
+        PCMDB(str(tmp_path))
+    reader = PCMDB(str(tmp_path), read_only=True)
+    assert top(reader.recall("pizza", now=T0 + 60))["gist"] == "Alice likes pizza"
+    for write in (lambda: reader.store("x marks spot"), lambda: reader.forget_cue("alice"),
+                  lambda: reader.associate("a1", "b1"), reader.consolidate):
+        with pytest.raises(PCMDBReadOnly):
+            write()
+    d.close()
+    with pytest.raises(PCMDBReadOnly):
+        d.store("Bob plays chess")
+    PCMDB(str(tmp_path)).close()
+
+
+def test_lock_holds_across_processes(tmp_path):
+    import pathlib
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    with PCMDB(str(tmp_path)) as d:
+        d.store("Alice likes pizza")
+        d.flush()
+
+        def cli(query):
+            return subprocess.run([sys.executable, "-m", "pcmdb", "--path", str(tmp_path), query],
+                                  cwd=root, capture_output=True, text=True, timeout=60)
+        read, write = cli("RECALL pizza"), cli("STORE Bob plays chess")
+        assert read.returncode == 0 and "Alice" in read.stdout and "read-only" in read.stderr
+        assert write.returncode != 0 and "read-only" in write.stderr
+
+
+def test_metadata_json_cannot_hold_does_not_break_saving(tmp_path):
+    with PCMDB(str(tmp_path)) as d:
+        mid = d.store("Alice likes pizza", now=T0, meta={"tags": {"a"}, 3: tmp_path})
+    with PCMDB(str(tmp_path)) as d:
+        assert d.get(mid)["meta"] == {"tags": ["a"], "3": str(tmp_path)}
 
 
 # ── agent integration ────────────────────────────────────────────

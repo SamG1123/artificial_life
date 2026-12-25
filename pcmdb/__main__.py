@@ -13,6 +13,7 @@ import os
 import sys
 
 from .db import PCMDB
+from .lock import PCMDBLocked, PCMDBReadOnly
 from .mql import MQLError, execute
 
 DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -41,14 +42,19 @@ def main() -> None:
     ap.add_argument("--path", default=DEFAULT_PATH)
     args = ap.parse_args()
 
-    db = PCMDB(args.path)
+    try:
+        db = PCMDB(args.path)
+    except PCMDBLocked as e:
+        print(f"{e}\nOpened read-only. To change memories, use /mql in the agent's text mode.",
+              file=sys.stderr)
+        db = PCMDB(args.path, read_only=True)
 
     if args.query:
         try:
             _print(execute(db, " ".join(args.query)))
-        except MQLError as e:
+        except (MQLError, PCMDBReadOnly) as e:
             sys.exit(f"MQL error: {e}")
-        db.flush()
+        db.close()
         return
 
     print(f"PCMDB at {args.path}  {db.stats()['traces']} memories. Type HELP or EXIT.")
@@ -68,9 +74,9 @@ def main() -> None:
             continue
         try:
             _print(execute(db, line))
-        except MQLError as e:
+        except (MQLError, PCMDBReadOnly) as e:
             print(f"MQL error: {e}")
-    db.flush()
+    db.close()
 
 
 if __name__ == "__main__":

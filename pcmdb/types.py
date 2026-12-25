@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 # Kinds a cue can have, most specific first. When the same label is seen
 # with two kinds, the more specific one wins.
-CUE_KINDS = ("entity", "artifact", "emotion", "tag", "keyword", "number", "time")
+CUE_KINDS = ("entity", "artifact", "emotion", "tag", "keyword", "number", "time", "negation")
 
 
 def kind_rank(kind: str) -> int:
@@ -52,6 +52,8 @@ class Trace:
     next: str | None = None
     merged: int = 1                         # how many traces were merged into this one
     meta: dict = field(default_factory=dict)
+    order: list[str] = field(default_factory=list)  # cues in the order the text named them
+    sig: str | None = ""                    # hash of the words the cues don't cover (None = unknown)
 
     def to_dict(self) -> dict:
         return {
@@ -60,7 +62,7 @@ class Trace:
             "importance": self.importance, "valence": self.valence,
             "accesses": self.accesses, "links": self.links,
             "prev": self.prev, "next": self.next, "merged": self.merged,
-            "meta": self.meta,
+            "meta": self.meta, "order": self.order, "sig": self.sig,
         }
 
     @classmethod
@@ -75,6 +77,7 @@ class Trace:
             links={k: float(v) for k, v in d.get("links", {}).items()},
             prev=d.get("prev"), next=d.get("next"),
             merged=int(d.get("merged", 1)), meta=d.get("meta", {}) or {},
+            order=list(d.get("order", [])), sig=d.get("sig"),
         )
 
 

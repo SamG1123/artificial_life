@@ -50,7 +50,8 @@ class CueGraph:
         self.index: dict[str, set[str]] = {}
         self.vectors: dict[str, np.ndarray] = {}
         self._matrix_labels: list[str] = []
-        self._matrix: np.ndarray | None = None
+        self._matrix: np.ndarray | None = None      # may have spare rows at the end
+        self.vectors_rev = 0                        # changes whenever the vectors do
         self._total_cue_entries = 0
 
     # ── building the graph ────────────────────────────────────────
@@ -62,8 +63,10 @@ class CueGraph:
             self.cues[label] = cue
             self.index.setdefault(label, set())
             if self.embedder is not None and label not in self.vectors:
-                self.vectors[label] = np.asarray(self.embedder.encode(label), dtype=np.float32)
-                self._matrix = None
+                vec = np.asarray(self.embedder.encode(label), dtype=np.float32)
+                self.vectors[label] = vec
+                self.vectors_rev += 1
+                self._append_vector(label, vec)
         else:
             cue.last_seen = max(cue.last_seen, now)
             if kind_rank(kind) < kind_rank(cue.kind):
@@ -106,17 +109,22 @@ class CueGraph:
             trace = self.traces.get(tid)
             if trace and label in trace.cues:
                 del trace.cues[label]
+                trace.order = [c for c in trace.order if c != label]
                 self._total_cue_entries -= 1
         self.index.pop(label, None)
         self.cues.pop(label, None)
         for other in self.assoc.pop(label, {}):
             self.assoc.get(other, {}).pop(label, None)
         if self.vectors.pop(label, None) is not None:
+            self.vectors_rev += 1
             self._matrix = None
 
     def hebbian(self, cues: dict[str, float], lr: float | None = None) -> None:
         lr = self.params.hebbian_lr if lr is None else lr
-        top = sorted(cues.items(), key=lambda kv: kv[1], reverse=True)[: self.params.max_pair_cues]
+        # "not" goes with everything, so linking it would only add noise.
+        linkable = [(c, s) for c, s in cues.items()
+                    if c not in self.cues or self.cues[c].kind != "negation"]
+        top = sorted(linkable, key=lambda kv: kv[1], reverse=True)[: self.params.max_pair_cues]
         for i, (a, sa) in enumerate(top):
             for b, sb in top[i + 1:]:
                 w = self.assoc.get(a, {}).get(b, 0.0)
@@ -146,11 +154,23 @@ class CueGraph:
 
     # ── recall ────────────────────────────────────────────────────
 
+    def _append_vector(self, label: str, vec: np.ndarray) -> None:
+        """Add a row to the built matrix, doubling it when full, instead of rebuilding."""
+        if self._matrix is None:
+            return
+        n = len(self._matrix_labels)
+        if n == len(self._matrix):
+            self._matrix = np.concatenate([self._matrix, np.zeros_like(self._matrix)])
+        self._matrix[n] = vec
+        self._matrix_labels.append(label)
+
     def _cue_matrix(self) -> tuple[list[str], np.ndarray | None]:
         if self._matrix is None and self.vectors:
             self._matrix_labels = list(self.vectors)
             self._matrix = np.stack([self.vectors[l] for l in self._matrix_labels])
-        return self._matrix_labels, self._matrix
+        if self._matrix is None:
+            return [], None
+        return self._matrix_labels, self._matrix[: len(self._matrix_labels)]
 
     def match_cues(self, query: dict[str, float]) -> dict[str, float]:
         """Map query cues onto stored cues: exact first, then fuzzy."""
@@ -222,7 +242,8 @@ class CueGraph:
                 + p.importance_weight * (trace.importance - 0.5)
                 + 0.3 * math.log(max(1, trace.merged)))
 
-    def score_traces(self, activation: dict[str, float], now: float
+    def score_traces(self, activation: dict[str, float], now: float,
+                     within: set[str] | None = None
                      ) -> list[tuple[str, float, list[tuple[str, float]]]]:
         if not self.traces or not activation:
             return []
@@ -230,26 +251,27 @@ class CueGraph:
         lam = p.alpha / (1.0 - p.alpha)
         n = len(self.traces)
         avg_len = max(1.0, self._total_cue_entries / n)
-        candidates: set[str] = set()
-        for c in activation:
-            candidates |= self.index.get(c, set())
-        out = []
-        for tid in candidates:
-            trace = self.traces[tid]
-            total_sal = sum(trace.cues.values()) or 1.0
-            ll = 0.0
-            matched = []
-            for c, a in activation.items():
-                s = trace.cues.get(c)
+        # Walk the inverted index, so only cues a trace really has cost anything.
+        found: dict[str, tuple[float, list[tuple[str, float]]]] = {}
+        totals: dict[str, float] = {}
+        for c, a in sorted(activation.items(), key=lambda kv: kv[1], reverse=True):
+            df = self.cues[c].df if c in self.cues else 0
+            p_c = (df + 0.5) / (n + 1.0) / avg_len
+            for tid in self.index.get(c, ()):
+                if within is not None and tid not in within:
+                    continue
+                cues = self.traces[tid].cues
+                if tid not in totals:
+                    totals[tid] = sum(cues.values()) or 1.0
+                    found[tid] = (0.0, [])
+                s = cues.get(c)
                 if not s:
                     continue
-                p_cm = s / total_sal
-                df = self.cues[c].df if c in self.cues else 0
-                p_c = (df + 0.5) / (n + 1.0) / avg_len
-                ll += a * math.log1p(lam * p_cm / p_c)
+                ll, matched = found[tid]
                 matched.append((c, a))
-            matched.sort(key=lambda x: x[1], reverse=True)
-            out.append((tid, ll + self.prior(trace, now), matched))
+                found[tid] = (ll + a * math.log1p(lam * s / totals[tid] / p_c), matched)
+        out = [(tid, ll + self.prior(self.traces[tid], now), matched)
+               for tid, (ll, matched) in found.items()]
         out.sort(key=lambda x: x[1], reverse=True)
         return out
 
@@ -267,21 +289,28 @@ class CueGraph:
             top = max(query.values()) or 1.0
             query = {c: v / top for c, v in query.items()}
         a0 = self.match_cues(query)
-        if context:
-            for c, a in self.match_cues(context).items():
-                a0[c] = max(a0.get(c, 0.0), a * p.context_weight)
         act = self.spread(a0)
         scored = self.score_traces(act, now)
+        temp = max(1e-6, p.temperature)
+        p_null = 1.0
+        if scored:
+            # Whether anything matches is decided by the query alone.
+            top_score = max(scored[0][1], p.null_score)
+            z_null = math.exp((p.null_score - top_score) / temp)
+            p_null = z_null / (z_null + sum(math.exp((s - top_score) / temp) for _, s, _ in scored))
+        if scored and context:
+            # Context (mood, negation) only re-ranks the memories that did match.
+            for c, a in self.match_cues(context).items():
+                a0[c] = max(a0.get(c, 0.0), a * p.context_weight)
+            act = self.spread(a0)
+            scored = self.score_traces(act, now, within={tid for tid, _, _ in scored})
         activated = sorted(act.items(), key=lambda kv: kv[1], reverse=True)
         if not scored:
             return RecallResult(query, activated[:20], [], 1.0)
 
-        temp = max(1e-6, p.temperature)
-        top_score = max(scored[0][1], p.null_score)
-        z_null = math.exp((p.null_score - top_score) / temp)
-        weights = [math.exp((s - top_score) / temp) for _, s, _ in scored]
-        z = z_null + sum(weights)
-        hits = [self._hit(tid, w / z, s, m)
+        weights = [math.exp((s - scored[0][1]) / temp) for _, s, _ in scored]
+        share = (1.0 - p_null) / sum(weights)
+        hits = [self._hit(tid, w * share, s, m)
                 for (tid, s, m), w in zip(scored[:limit], weights[:limit])]
 
         if expand:
@@ -301,7 +330,7 @@ class CueGraph:
                         extra[oid] = self._hit(oid, prob, 0.0, [], via)
             hits += sorted(extra.values(), key=lambda x: x.probability, reverse=True)[: max(1, limit // 2)]
 
-        return RecallResult(query, activated[:20], hits, z_null / z)
+        return RecallResult(query, activated[:20], hits, p_null)
 
     def predict(self, query: dict[str, float], now: float, limit: int = 5,
                 context: dict[str, float] | None = None) -> dict:
@@ -395,6 +424,20 @@ class CueGraph:
         den = sum(max(a.cues.get(k, 0.0), b.cues.get(k, 0.0)) for k in keys)
         return num / den if den else 0.0
 
+    @staticmethod
+    def same_statement(a: Trace, b: Trace) -> bool:
+        """True if one trace says what the other says, give or take extra detail.
+
+        Similar cues are not enough: "allergic" / "not allergic", "room 4" /
+        "room 7" and "Alice owes Bob" / "Bob owes Alice" overlap almost fully.
+        An added word is an elaboration; a replaced or moved one is another fact.
+        """
+        if a.sig is None or a.sig != b.sig:
+            return False
+        short, long = sorted((a.order, b.order), key=len)
+        rest = iter(long)
+        return all(label in rest for label in short)
+
     def near_duplicates(self, threshold: float, max_pairs: int = 200) -> list[tuple[str, str, float]]:
         pairs, seen = [], set()
         for tid, trace in self.traces.items():
@@ -407,7 +450,7 @@ class CueGraph:
                     continue
                 seen.add((tid, oid))
                 sim = self.similarity(trace, self.traces[oid])
-                if sim >= threshold:
+                if sim >= threshold and self.same_statement(trace, self.traces[oid]):
                     pairs.append((tid, oid, sim))
                     if len(pairs) >= max_pairs:
                         return pairs
@@ -426,6 +469,8 @@ class CueGraph:
             keep.gist = drop.gist
         if keep.raw is None and drop.raw:
             keep.raw = drop.raw
+        if len(drop.order) > len(keep.order):
+            keep.order = list(drop.order)
         self.remove_trace(drop_id)
         for c, s in new_cues.items():
             if c not in keep.cues:

@@ -14,7 +14,7 @@ A test (`test_pcmdb_does_not_depend_on_an_llm`) keeps it that way.
 | Layer | File | What it is |
 |---|---|---|
 | **PCGM**: Probabilistic Cue Graph Memory | `pcgm.py` | The research core. Memories are sparse sets of weighted cues in a graph. Recall is spreading activation plus Bayesian scoring; reconstruction is probabilistic pattern completion. No storage, no I/O. |
-| **PCMDB**: Probabilistic Cognitive Memory Database | `db.py`, `mql.py`, `reconstruct.py`, `extract.py` | The database around the core: cue extraction, persistence, thread safety, consolidation, readable reconstruction output, and the Memory Query Language (MQL). |
+| **PCMDB**: Probabilistic Cognitive Memory Database | `db.py`, `mql.py`, `reconstruct.py`, `extract.py`, `lock.py` | The database around the core: cue extraction, persistence, thread safety, consolidation, readable reconstruction output, and the Memory Query Language (MQL). |
 
 ## 1. PCGM: the original idea
 
@@ -25,10 +25,15 @@ A test (`test_pcmdb_does_not_depend_on_an_llm`) keeps it that way.
 ### Data model
 
 - **Cue**: a normalized label (`"alice"`, `"pizza"`, `"joy"`, `"monday"`) with a kind
-  (entity, keyword, artifact, number, emotion, time, tag) and a document frequency.
+  (entity, keyword, artifact, number, emotion, time, tag, negation) and a document frequency.
 - **Trace** (one memory): a set of `cue -> salience` (0..1) with a time stamp, an
   importance, an access history and, optionally, a short gist. A trace does **not**
   need its original text: in pure PCGM mode (`raw_ttl = 0`) the text is never kept.
+- **Statement shape**: a cue set can't tell "Alice owes Bob" from "Bob owes Alice", so a
+  trace also keeps the order of its cues and a hash of the words they don't cover
+  ("not", "from", "to"). Two traces count as the same statement only if the hashes match
+  and one order is contained in the other: added detail merges, a replaced or moved
+  word doesn't.
 - **Cue–cue associations**: symmetric weights learned by Hebbian co-occurrence:
   `w += lr * s_i * s_j * (1 - w)`, so weights stay in [0, 1).
 - **Trace–trace links**: temporal (`prev` / `next` within a session) and explicit
@@ -52,7 +57,10 @@ A test (`test_pcmdb_does_not_depend_on_an_llm`) keeps it that way.
 4. **Null hypothesis.** A "no matching memory" option competes in the softmax, so the
    posterior is calibrated: weak cues give a high `null_probability`
    ("I don't remember") instead of a confident wrong answer.
-5. **Testing effect.** A memory that is recalled confidently gets an access time
+5. **Context.** Mood and negation cues only re-rank memories the query already
+   matched, sharing out `1 − P(null)`. They can't cause a recall by themselves, unless
+   the query text is empty and context is all there is to go on.
+6. **Testing effect.** A memory that is recalled confidently gets an access time
    stamp, which strengthens it, as recall does in people.
 
 ### Reconstruction: pattern completion
@@ -88,12 +96,19 @@ with the context but were not mentioned (anticipated cues).
 | `RECALL` | PCGM recall. `RECONSTRUCT` adds pattern completion: a probability for every cue of the remembered event, each marked supported or inferred. |
 | `ASSOCIATE` | Link two memories (trace ids) or two concepts (cue labels). |
 | `CONSOLIDATE` | Sleep-time maintenance: decay associations, drop old raw text (memory becomes cue-only), merge near-duplicate traces, forget weak memories, prune orphan cues. |
-| `FORGET` | By id, by cue ("forget everything about X"), or below a strength threshold. |
+| `FORGET` | By id, by cue ("forget everything about X", which also searches the stored text), or below a strength threshold. |
 | `PREDICT` | Anticipate memories and cues that are likely to matter next. |
 
 Storage is a JSON document plus an `.npz` file of cue vectors, written atomically
-and throttled. That's enough for one agent's memory (tens of thousands of traces).
+and throttled. Each save rewrites the whole document, so large stores save less often
+(at most about 5% of the time); a crash can lose the changes since the last save. That's enough for one agent's memory (tens of thousands of traces).
 The graph and index are kept in plain dicts so a backend can be swapped later.
+
+**Safety.** One process at a time can write to a store (`lock.py`); others can open it
+with `read_only=True`, which the MQL shell does by itself while the agent runs. Each
+good start copies the store to `pcmdb.json.bak`. A damaged `pcmdb.json` is renamed to
+`pcmdb.json.corrupt-<time>` and the backup is used. `FORGET` is saved at once and
+purges the backup as well, but not a `.corrupt-` file: delete those by hand.
 
 ### Memory lifecycle
 

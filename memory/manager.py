@@ -319,7 +319,9 @@ class MemorySystem(MemoryManager):
         try:
             return self.pcmdb.store(text, kind=kind, importance=importance,
                                     context=context, cues=cues, meta=meta)
-        except Exception:
+        except Exception as e:  # a memory failure must not stop the agent
+            import logging
+            logging.getLogger("memory").warning("PCMDB could not store a memory: %s", e)
             return None
 
     def recall_context(self, query: str, *, limit: int = 4,

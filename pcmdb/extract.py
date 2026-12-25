@@ -7,6 +7,7 @@ with the same signature: ``text -> {label: (kind, salience)}``.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 
@@ -44,8 +45,24 @@ NEGATIVE = {"sadness", "anger", "fear", "fatigue", "boredom"}
 
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_'\-]*|\d+(?:[.:/]\d+)*")
 _ARTIFACT = re.compile(r"(?:https?://\S+)|(?:[A-Za-z]:\\[^\s\"']+)|(?:[\w\-]+\.(?:py|md|txt|json|csv|pdf|docx|xlsx|pptx|exe|html|js|ts|png|jpg)\b)")
+_WORD = re.compile(r"[^\W_]+")
 _QUOTED = re.compile(r"[\"“]([^\"”]{2,60})[\"”]")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+# "not" is a cue of its own, so "allergic" and "not allergic" stay different.
+NEGATION = "not"
+NEGATIONS = frozenset("""not no never none nobody nothing neither nor cannot without
+dont didnt doesnt isnt wasnt cant wont""".split())
+
+# Words that can be added or left out without changing what a sentence says.
+FILLER = frozenset("""a an the again also just please really very so ok okay now still
+already quite rather well hey hi hello thanks thank""".split())
+
+
+def is_negation(token: str) -> bool:
+    low = token.lower()
+    return low in NEGATIONS or low.endswith("n't")
 
 
 TIME_WORDS = frozenset("""morning afternoon evening night tonight yesterday tomorrow
@@ -84,6 +101,48 @@ def normalize_label(text: str) -> str:
     return " ".join(stem(t) for t in text.lower().split() if t)
 
 
+def statement_shape(text: str, cues: dict[str, float], tags: list[str] | None = None
+                    ) -> tuple[list[str], str]:
+    """What the bare cue set loses: the order of the cues, and every other word.
+
+    Returns ``(order, sig)``. ``order`` lists the cues by first mention. ``sig``
+    hashes the remaining words that carry meaning ("not", "from", "to", words
+    over the cue limit, repeats) plus explicit tags. Two traces are the same
+    statement only if both agree (``CueGraph.same_statement``).
+    """
+    parts = {p for label in cues for p in _WORD.findall(label)} | set(cues)
+    order: list[str] = []
+    rest: list[str] = []
+    seen: set[str] = set()
+    for tok in _TOKEN.findall((text or "").replace("\u2019", "'")):
+        low = tok.lower()
+        if is_negation(low):
+            rest.append(NEGATION)
+            continue
+        if low in FILLER:
+            continue
+        label = EMOTIONS.get(low) or (low if low in parts else stem(low))
+        if label in parts and label not in seen:
+            seen.add(label)
+            order.append(label)
+        else:
+            rest.append(label)
+    key = " ".join(rest) + "|" + " ".join(sorted(tags or []))
+    return order, hashlib.blake2b(key.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def mentions(text: str, phrase: str) -> bool:
+    """True if *text* contains *phrase* as whole words, ignoring word endings."""
+    words, target = _WORD.findall((text or "").lower()), _WORD.findall(phrase.lower())
+    if not target:
+        return False
+    n = len(target)
+    for a, b in ((words, target), ([stem(w) for w in words], [stem(w) for w in target])):
+        if any(a[i:i + n] == b for i in range(len(a) - n + 1)):
+            return True
+    return False
+
+
 def make_gist(text: str, limit: int = 160) -> str:
     text = " ".join((text or "").split())
     if not text:
@@ -114,12 +173,12 @@ class CueExtractor:
         return self.extract(text)
 
     def extract(self, text: str) -> dict[str, tuple[str, float]]:
-        text = text or ""
+        text = (text or "").replace("\u2019", "'")
         cues: dict[str, tuple[str, float]] = {}
 
         def add(label: str, kind: str, sal: float) -> None:
             label = label.strip()
-            if not label or len(label) < 2:
+            if not label or (len(label) < 2 and kind != "number"):
                 return
             old = cues.get(label)
             if old is None or sal > old[1]:
@@ -163,12 +222,14 @@ class CueExtractor:
 
         for tok in _TOKEN.findall(consumed):
             low = tok.lower()
+            if is_negation(low):
+                cues[NEGATION] = ("negation", 0.4)
+                continue
             if low in EMOTIONS:
                 add(EMOTIONS[low], "emotion", 0.7)
                 continue
             if tok[0].isdigit():
-                if len(tok) >= 2 or ":" in tok:
-                    add(low, "number", 0.4)
+                add(low, "number", 0.4)
                 continue
             if low in STOPWORDS or len(low) < 3:
                 continue
@@ -183,7 +244,11 @@ class CueExtractor:
                 add(label, cues[label][0], cues[label][1])
 
         ranked = sorted(cues.items(), key=lambda kv: kv[1][1], reverse=True)
-        return dict(ranked[: self.max_cues])
+        kept = dict(ranked[: self.max_cues])
+        if NEGATION in cues and NEGATION not in kept:     # never crowded out
+            kept.popitem()
+            kept[NEGATION] = cues[NEGATION]
+        return kept
 
 
 def valence_of(cues: dict[str, tuple[str, float]]) -> float:

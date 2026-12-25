@@ -11,12 +11,15 @@
     db.mql('RECALL "dinner with alice" LIMIT 3')
 
 Thread-safe; persisted as JSON + .npz, written atomically and throttled.
+One process at a time can write to a directory (PCMDBLocked otherwise);
+others can open it with read_only=True. close() releases it.
 """
 
 from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import threading
 import time
@@ -26,10 +29,14 @@ from typing import Callable, Iterable
 import numpy as np
 
 from .embed import HashEmbedder, default_threshold
-from .extract import CueExtractor, make_gist, normalize_label, time_cues, valence_of
+from .extract import (NEGATION, STOPWORDS, CueExtractor, make_gist, mentions,
+                      normalize_label, statement_shape, time_cues, valence_of)
+from .lock import PCMDBReadOnly, StoreLock
 from .pcgm import CueGraph, PCGMParams
 from .reconstruct import humanize_age, reconstruct
 from .types import Cue, Trace
+
+log = logging.getLogger("pcmdb")
 
 DAY = 86400.0
 FORMAT_VERSION = 1
@@ -55,6 +62,7 @@ class PCMDB:
         min_forget_age: float = DAY,
         assoc_half_life: float = 14 * DAY,
         reinforce_threshold: float = 0.5,
+        read_only: bool = False,
     ):
         self.path = path
         self.embedder = embedder or HashEmbedder()
@@ -79,11 +87,24 @@ class PCMDB:
         self._last_consolidation: float | None = None
         self._dirty = False
         self._last_save = 0.0
+        self._save_cost = 0.0             # seconds the last save took
+        self._saved_vectors_rev = -1
+        self._refresh_backup = False
+        self.read_only = read_only
+        self._closed = False
+        self._store_lock: StoreLock | None = None
 
-        if path:
-            os.makedirs(path, exist_ok=True)
+        if path and read_only:
             self._load()
-            atexit.register(self.flush)
+        elif path:
+            os.makedirs(path, exist_ok=True)
+            self._store_lock = StoreLock(path)
+            try:
+                self._load()
+            except BaseException:
+                self._store_lock.release()
+                raise
+            atexit.register(self.close)
 
     # ── helpers ───────────────────────────────────────────────────
 
@@ -121,9 +142,33 @@ class PCMDB:
                     out[label] = ("emotion" if key in ("emotion", "mood") else "tag", salience)
         return out
 
+    def _query_cues(self, text: str, context: dict | None) -> tuple[dict, dict]:
+        """Split a query into cues that must match and context that only re-ranks."""
+        q = {label: sal for label, (_, sal) in self.extractor(text or "").items()}
+        ctx = {label: sal for label, (_, sal) in self._context_cues(context, 1.0).items()}
+        if not (text or "").strip():
+            return ctx, {}               # asked by context alone ("what felt joyful?")
+        if NEGATION in q:
+            ctx[NEGATION] = 1.0
+            del q[NEGATION]
+        return q, ctx
+
+    def _check_writable(self) -> None:
+        if self.read_only or self._closed:
+            raise PCMDBReadOnly("this PCMDB is " + ("closed" if self._closed else "read-only"))
+
     def _touch(self) -> None:
         self._dirty = True
-        if self.path and time.time() - self._last_save >= self.autosave_seconds:
+        # A save rewrites the whole store, so big stores save less often: at
+        # most about 5% of the time goes into saving.
+        wait = max(self.autosave_seconds, 20 * self._save_cost) if self.autosave_seconds > 0 else 0
+        if self.path and time.time() - self._last_save >= wait:
+            self._save()
+
+    def _erase(self) -> None:
+        """Save right after an explicit FORGET, and purge it from the backup too."""
+        self._dirty = self._refresh_backup = True
+        if self.path:
             self._save()
 
     # ── STORE ─────────────────────────────────────────────────────
@@ -137,19 +182,22 @@ class PCMDB:
         near-duplicate it reinforced), or None if no cues could be found."""
         now = time.time() if now is None else now
         extracted = self._cues_from(text, cues, context, now, add_time_cues)
-        if not any(k != "time" for k, _ in extracted.values()):
+        if not any(k not in ("time", "negation") for k, _ in extracted.values()):
             return None
         trace_cues = {label: sal for label, (_, sal) in extracted.items()}
         kinds = {label: k for label, (k, _) in extracted.items()}
         importance = max(0.0, min(1.0, importance))
+        order, sig = statement_shape(text, trace_cues, [normalize_label(c) for c in cues or ()])
 
         with self._lock:
-            probe = Trace("probe", trace_cues, now)
+            self._check_writable()
+            probe = Trace("probe", trace_cues, now, order=order, sig=sig)
             for tid in reversed(list(self.graph.traces)[-20:]):
                 old = self.graph.traces[tid]
                 if now - old.created > self.dedupe_window:
                     break
-                if CueGraph.similarity(probe, old) >= self.dedupe_threshold:
+                if (CueGraph.similarity(probe, old) >= self.dedupe_threshold
+                        and CueGraph.same_statement(probe, old)):
                     old.accesses = (old.accesses + [now])[-20:]
                     old.importance = max(old.importance, importance)
                     self._touch()
@@ -161,7 +209,8 @@ class PCMDB:
                 gist=(gist or make_gist(text)) if self.keep_gist else "",
                 raw=(text if keep and text else None), kind=kind,
                 importance=importance, valence=valence_of(extracted),
-                accesses=[now], meta=dict(meta or {}),
+                accesses=[now], meta=_json_safe(meta or {}),
+                order=order, sig=sig,
             )
             last = self.graph.traces.get(self._last_id) if self._last_id else None
             if last is not None and now - last.created <= self.session_gap:
@@ -179,11 +228,10 @@ class PCMDB:
                reconstruct_memory: bool = False, reinforce: bool = True,
                now: float | None = None, as_dict: bool = True):
         now = time.time() if now is None else now
-        q = {label: sal for label, (_, sal) in self.extractor(query or "").items()}
-        ctx = {label: sal for label, (_, sal) in self._context_cues(context, 1.0).items()}
+        q, ctx = self._query_cues(query, context)
         with self._lock:
             result = self.graph.recall(q, now, limit=limit, context=ctx)
-            if reinforce:
+            if reinforce and not (self.read_only or self._closed):
                 touched = False
                 for h in result.hits:
                     if h.via == "cue" and h.probability >= self.reinforce_threshold:
@@ -223,12 +271,13 @@ class PCMDB:
         """Link two memories (trace ids) or two concepts (cue labels)."""
         now = time.time()
         with self._lock:
+            self._check_writable()
             ta, tb = self.graph.traces.get(a), self.graph.traces.get(b)
             if ta is not None and tb is not None:
                 w = max(ta.links.get(b, 0.0), min(1.0, max(0.0, weight)))
                 ta.links[b] = tb.links[a] = w
                 if relation:
-                    ta.meta.setdefault("relations", {})[b] = relation
+                    ta.meta.setdefault("relations", {})[b] = str(relation)
             else:
                 la, lb = normalize_label(a), normalize_label(b)
                 if not la or not lb or la == lb:
@@ -244,8 +293,7 @@ class PCMDB:
     def predict(self, text: str, *, limit: int = 5, context: dict | None = None,
                 now: float | None = None) -> dict:
         now = time.time() if now is None else now
-        q = {label: sal for label, (_, sal) in self.extractor(text or "").items()}
-        ctx = {label: sal for label, (_, sal) in self._context_cues(context, 1.0).items()}
+        q, ctx = self._query_cues(text, context)
         with self._lock:
             pred = self.graph.predict(q, now, limit=limit, context=ctx)
         return {"memories": [h.to_dict() for h in pred["memories"]],
@@ -258,6 +306,7 @@ class PCMDB:
         """Sleep-time maintenance. Safe to call often; work scales with time passed."""
         now = time.time() if now is None else now
         with self._lock:
+            self._check_writable()
             g = self.graph
             stats = {"traces_before": len(g.traces)}
             elapsed = 0.0 if self._last_consolidation is None else max(0.0, now - self._last_consolidation)
@@ -316,39 +365,64 @@ class PCMDB:
 
     def forget(self, trace_id: str) -> bool:
         with self._lock:
+            self._check_writable()
             ok = self.graph.remove_trace(trace_id) is not None
             if ok:
                 if self._last_id == trace_id:
                     self._last_id = None
-                self._touch()
+                self._erase()
             return ok
 
     def forget_cue(self, label: str, drop_traces: bool = True) -> int:
-        """Forget a concept. With drop_traces, every memory containing it goes too."""
-        label = normalize_label(label)
+        """Forget a concept. With drop_traces, every memory mentioning it goes too;
+        without, those memories stay but lose the cue and any text that names it.
+
+        The stored text is searched as well, because long texts have words that
+        didn't make it into the cue set. Returns how many memories were affected."""
+        phrase, label = label, normalize_label(label)
+        g = self.graph
         with self._lock:
-            if label not in self.graph.cues:
+            self._check_writable()
+            if not label or label == NEGATION:
                 return 0
-            ids = list(self.graph.index.get(label, ()))
-            if drop_traces:
-                for tid in ids:
-                    self.graph.remove_trace(tid)
-                if self._last_id in ids:
-                    self._last_id = None
-            self.graph.remove_cue(label)
-            self._touch()
+            # "will" or "it" would match nearly every text: exact cue only.
+            search = not all(w in STOPWORDS for w in phrase.lower().split())
+
+            def named(text: str | None) -> bool:
+                return bool(search and text and mentions(text, phrase))
+
+            labels = [c for c in g.cues if c == label or named(c)]
+            ids = {tid for c in labels for tid in g.index.get(c, ())}
+            ids |= {tid for tid, t in g.traces.items()
+                    if named(t.raw) or named(t.gist) or (t.meta and named(_flat(t.meta)))}
+            if not labels and not ids:
+                return 0
+            for tid in ids:
+                if drop_traces:
+                    g.remove_trace(tid)
+                    continue
+                t = g.traces[tid]
+                t.raw = None if named(t.raw) else t.raw
+                t.gist = "" if named(t.gist) else t.gist
+                t.meta = {k: v for k, v in t.meta.items() if not named(_flat({k: v}))}
+            if self._last_id not in g.traces:
+                self._last_id = None
+            for c in labels:
+                g.remove_cue(c)
+            self._erase()
             return len(ids)
 
     def forget_weak(self, threshold: float | None = None, now: float | None = None) -> int:
         now = time.time() if now is None else now
         threshold = self.forget_threshold if threshold is None else threshold
         with self._lock:
+            self._check_writable()
             weak = [tid for tid, t in self.graph.traces.items()
                     if self.graph.prior(t, now) < threshold]
             for tid in weak:
                 self.graph.remove_trace(tid)
             if weak:
-                self._touch()
+                self._erase()
             return len(weak)
 
     # ── inspection ────────────────────────────────────────────────
@@ -370,7 +444,7 @@ class PCMDB:
             return {"traces": len(g.traces), "cues": len(g.cues), "associations": edges,
                     "traces_with_text": with_text,
                     "cue_only_traces": len(g.traces) - with_text,
-                    "embedder": getattr(self.embedder, "backend", type(self.embedder).__name__),
+                    "embedder": self._embedder_name(),
                     "path": self.path}
 
     def mql(self, query: str) -> dict:
@@ -384,16 +458,38 @@ class PCMDB:
             if self.path and self._dirty:
                 self._save()
 
+    def close(self) -> None:
+        """Save and let another process open the store. Later writes raise PCMDBReadOnly."""
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self.flush()
+            finally:
+                self._closed = True
+                atexit.unregister(self.close)
+                if self._store_lock is not None:
+                    self._store_lock.release()
+
+    def __enter__(self) -> "PCMDB":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def _files(self) -> tuple[str, str]:
         return os.path.join(self.path, "pcmdb.json"), os.path.join(self.path, "cue_vectors.npz")
 
     def _save(self) -> None:
+        if self.read_only or self._closed:
+            return
+        started = time.time()
         main_file, vec_file = self._files()
         g = self.graph
         assoc = {a: {b: round(w, 5) for b, w in row.items() if a < b} for a, row in g.assoc.items()}
         doc = {
             "version": FORMAT_VERSION,
-            "embedder": getattr(self.embedder, "backend", type(self.embedder).__name__),
+            "embedder": self._embedder_name(),
             "state": {"last_id": self._last_id, "last_consolidation": self._last_consolidation},
             "cues": [c.to_dict() for c in g.cues.values()],
             "traces": [t.to_dict() for t in g.traces.values()],
@@ -401,53 +497,128 @@ class PCMDB:
         }
         try:
             _atomic_write(main_file, json.dumps(doc, ensure_ascii=False).encode("utf-8"))
-            if g.vectors:
-                labels = list(g.vectors)
-                tmp = vec_file + ".tmp.npz"
-                np.savez_compressed(tmp, labels=np.array(labels, dtype=str),
-                                    vectors=np.stack([g.vectors[l] for l in labels]))
-                _replace(tmp, vec_file)
+            if self._saved_vectors_rev != g.vectors_rev:
+                self._save_vectors(vec_file)
+                self._saved_vectors_rev = g.vectors_rev
+            if self._refresh_backup:
+                _copy(main_file, main_file + ".bak")
+                self._refresh_backup = False
             self._dirty = False
-            self._last_save = time.time()
-        except OSError:
-            self._last_save = time.time()   # retry on the next throttle window
+        except OSError as e:         # stays dirty: retried on the next throttle window
+            log.warning("could not save PCMDB at %s: %s", self.path, e)
+        self._last_save = time.time()
+        self._save_cost = self._last_save - started
+
+    def _save_vectors(self, vec_file: str) -> None:
+        g = self.graph
+        if not g.vectors:
+            if os.path.exists(vec_file):
+                os.remove(vec_file)
+            return
+        labels = list(g.vectors)
+        tmp = vec_file + ".tmp.npz"
+        np.savez_compressed(tmp, labels=np.array(labels, dtype=str),
+                            vectors=np.stack([g.vectors[l] for l in labels]))
+        _replace(tmp, vec_file)
+
+    def _embedder_name(self) -> str:
+        return getattr(self.embedder, "backend", type(self.embedder).__name__)
 
     def _load(self) -> None:
+        """Load the store. A damaged file is set aside, never overwritten, and
+        the backup from the last good start is used. A file that can't be read
+        at all (OSError) raises: starting empty would wipe it on the next save."""
         main_file, vec_file = self._files()
         if not os.path.exists(main_file):
             return
+        backup = main_file + ".bak"
         try:
-            with open(main_file, "r", encoding="utf-8") as f:
-                doc = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            return
+            doc = _read_doc(main_file)
+        except _DAMAGED as e:
+            doc = None
+            if os.path.exists(backup):
+                try:
+                    doc = _read_doc(backup)
+                except _DAMAGED:
+                    pass
+            source = "the last backup" if doc else "an empty memory"
+            if self.read_only:
+                log.warning("%s is damaged (%s); reading %s", main_file, e, source)
+            else:
+                aside = f"{main_file}.corrupt-{time.time_ns()}"
+                _replace(main_file, aside)
+                log.warning("%s was damaged (%s); kept as %s, continuing from %s",
+                            main_file, e, aside, source)
+                self._dirty = True
+            if doc is None:
+                return
+        else:
+            if not self.read_only:
+                try:
+                    _copy(main_file, backup)
+                except OSError as e:
+                    log.warning("could not back up %s: %s", main_file, e)
+
         g = self.graph
-        g.cues = {d["label"]: Cue.from_dict(d) for d in doc.get("cues", [])}
-        g.traces = {d["id"]: Trace.from_dict(d) for d in doc.get("traces", [])}
-        g.assoc = {}
-        for a, row in doc.get("assoc", {}).items():
-            for b, w in row.items():
-                g.assoc.setdefault(a, {})[b] = float(w)
-                g.assoc.setdefault(b, {})[a] = float(w)
-        state = doc.get("state", {})
-        self._last_id = state.get("last_id")
-        self._last_consolidation = state.get("last_consolidation")
+        g.cues, g.traces, g.assoc = doc["cues"], doc["traces"], doc["assoc"]
+        self._last_id = doc["state"].get("last_id")
+        self._last_consolidation = doc["state"].get("last_consolidation")
         g.rebuild_stats()
 
-        same_embedder = doc.get("embedder") == getattr(self.embedder, "backend", type(self.embedder).__name__)
-        if same_embedder and os.path.exists(vec_file):
+        if doc["embedder"] == self._embedder_name() and os.path.exists(vec_file):
             try:
-                data = np.load(vec_file)
-                g.vectors = {str(l): v.astype(np.float32) for l, v in zip(data["labels"], data["vectors"])}
+                with np.load(vec_file) as data:
+                    g.vectors = {str(l): v.astype(np.float32)
+                                 for l, v in zip(data["labels"], data["vectors"])}
             except Exception:
                 g.vectors = {}
-        missing = [l for l in g.cues if l not in g.vectors]
-        for label in missing:
-            g.vectors[label] = np.asarray(self.embedder.encode(label), dtype=np.float32)
-        for label in [l for l in g.vectors if l not in g.cues]:
+        on_disk = set(g.vectors)
+        for label in g.cues:
+            if label not in g.vectors:
+                g.vectors[label] = np.asarray(self.embedder.encode(label), dtype=np.float32)
+        for label in on_disk - set(g.cues):
             del g.vectors[label]
         g._matrix = None
+        self._saved_vectors_rev = g.vectors_rev if on_disk == set(g.vectors) else -1
         self._last_save = time.time()
+
+
+_DAMAGED = (ValueError, KeyError, TypeError, AttributeError)
+
+
+def _read_doc(path: str) -> dict:
+    """Read and fully parse a store file. Raises one of _DAMAGED if it is malformed."""
+    with open(path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    assoc: dict[str, dict[str, float]] = {}
+    for a, row in doc.get("assoc", {}).items():
+        for b, w in row.items():
+            assoc.setdefault(a, {})[b] = float(w)
+            assoc.setdefault(b, {})[a] = float(w)
+    return {"cues": {d["label"]: Cue.from_dict(d) for d in doc["cues"]},
+            "traces": {d["id"]: Trace.from_dict(d) for d in doc["traces"]},
+            "assoc": assoc, "state": dict(doc.get("state") or {}),
+            "embedder": doc.get("embedder")}
+
+
+def _json_safe(value):
+    """Metadata in a form JSON can hold, so one odd value can't block every save."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _copy(src: str, dst: str) -> None:
+    with open(src, "rb") as f:
+        _atomic_write(dst, f.read())
+
+
+def _flat(meta: dict) -> str:
+    return json.dumps(meta, ensure_ascii=False)
 
 
 def _replace(src: str, dst: str) -> None:

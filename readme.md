@@ -143,7 +143,7 @@ python -m pcmdb PREDICT making coffee
 python -m pcmdb.bench                               # benchmark vs vector retrieval
 ```
 
-Operations: `STORE`, `RECALL`, `ASSOCIATE`, `CONSOLIDATE`, `FORGET`, `PREDICT`, plus `GET` and `STATS`. In `text_mode.py`, `/recall <cues>` and `/mql <query>` do the same while the agent runs.
+Operations: `STORE`, `RECALL`, `ASSOCIATE`, `CONSOLIDATE`, `FORGET`, `PREDICT`, plus `GET` and `STATS`. In `text_mode.py`, `/recall <cues>` and `/mql <query>` do the same while the agent runs. Only one process can write to a store, so the shell opens it read-only while the agent is running.
 
 Without `sentence-transformers` installed, cues match by spelling (typos and word forms). With it installed, they also match by meaning ("novel" ~ "book").
 
