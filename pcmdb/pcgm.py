@@ -14,10 +14,11 @@ See DESIGN.md for the maths.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
+from .scoring import ScoreIndex
 from .types import Cue, Hit, RecallResult, Trace, kind_rank
 
 
@@ -40,6 +41,16 @@ class PCGMParams:
     context_weight: float = 0.3   # activation given to context cues (mood, time)
 
 
+@dataclass
+class Changes:
+    """What changed since the last save, so PCMDB can log just that."""
+    traces: dict[str, None] = field(default_factory=dict)   # changed, added or removed, in order
+    cues: set[str] = field(default_factory=set)
+    new_cues: set[str] = field(default_factory=set)     # subset of cues: vector is new too
+    pairs: set[tuple[str, str]] = field(default_factory=set)
+    full: bool = False                                  # too broad to list
+
+
 class CueGraph:
     def __init__(self, embedder=None, params: PCGMParams | None = None):
         self.embedder = embedder
@@ -53,6 +64,20 @@ class CueGraph:
         self._matrix: np.ndarray | None = None      # may have spare rows at the end
         self.vectors_rev = 0                        # changes whenever the vectors do
         self._total_cue_entries = 0
+        self._scores = ScoreIndex()
+        self.changes: Changes | None = None         # set by PCMDB when it persists
+
+    def changed(self, *trace_ids: str) -> None:
+        """Call after editing a trace's fields (other than its cues) directly."""
+        for tid in trace_ids:
+            if tid in self.traces:
+                self._scores.sync(self.traces[tid])
+        if self.changes is not None:
+            self.changes.traces.update(dict.fromkeys(trace_ids))
+
+    def _changed_broadly(self) -> None:
+        if self.changes is not None:
+            self.changes.full = True
 
     # ── building the graph ────────────────────────────────────────
 
@@ -67,10 +92,14 @@ class CueGraph:
                 self.vectors[label] = vec
                 self.vectors_rev += 1
                 self._append_vector(label, vec)
+            if self.changes is not None:
+                self.changes.new_cues.add(label)
         else:
             cue.last_seen = max(cue.last_seen, now)
             if kind_rank(kind) < kind_rank(cue.kind):
                 cue.kind = kind
+        if self.changes is not None:
+            self.changes.cues.add(label)
         return cue
 
     def add_trace(self, trace: Trace, kinds: dict[str, str], now: float) -> None:
@@ -80,12 +109,15 @@ class CueGraph:
             cue.df += 1
             self.index.setdefault(label, set()).add(trace.id)
             self._total_cue_entries += 1
+        self._scores.add(trace)
+        self.changed(trace.id)
         self.hebbian(trace.cues)
 
     def remove_trace(self, trace_id: str) -> Trace | None:
         trace = self.traces.pop(trace_id, None)
         if trace is None:
             return None
+        self._scores.remove(trace)
         for label in trace.cues:
             cue = self.cues.get(label)
             if cue:
@@ -102,14 +134,18 @@ class CueGraph:
             prev.next = nxt.id if nxt else None
         if nxt is not None:
             nxt.prev = prev.id if prev else None
+        self.changed(trace_id, *trace.links, *(t.id for t in (prev, nxt) if t))
         return trace
 
     def remove_cue(self, label: str) -> None:
+        self._changed_broadly()
+        self._scores.drop_postings(label)
         for tid in list(self.index.get(label, ())):
             trace = self.traces.get(tid)
             if trace and label in trace.cues:
                 del trace.cues[label]
                 trace.order = [c for c in trace.order if c != label]
+                self._scores.sync(trace)
                 self._total_cue_entries -= 1
         self.index.pop(label, None)
         self.cues.pop(label, None)
@@ -129,6 +165,8 @@ class CueGraph:
             for b, sb in top[i + 1:]:
                 w = self.assoc.get(a, {}).get(b, 0.0)
                 w += lr * sa * sb * (1.0 - w)
+                if self.changes is not None:
+                    self.changes.pairs.add((a, b))
                 self.assoc.setdefault(a, {})[b] = w
                 self.assoc.setdefault(b, {})[a] = w
 
@@ -136,6 +174,8 @@ class CueGraph:
         w = max(self.assoc.get(a, {}).get(b, 0.0), min(0.99, max(0.0, weight)))
         self.assoc.setdefault(a, {})[b] = w
         self.assoc.setdefault(b, {})[a] = w
+        if self.changes is not None:
+            self.changes.pairs.add((a, b))
 
     def rebuild_stats(self) -> None:
         """Recompute df, the index and counters from the traces (after load)."""
@@ -151,6 +191,9 @@ class CueGraph:
                 self.index.setdefault(label, set()).add(trace.id)
                 self._total_cue_entries += 1
         self._matrix = None
+        self._scores = ScoreIndex()
+        for trace in self.traces.values():
+            self._scores.add(trace)
 
     # ── recall ────────────────────────────────────────────────────
 
@@ -211,9 +254,11 @@ class CueGraph:
                 neigh = self.assoc.get(c)
                 if not neigh:
                     continue
-                fan = 1.0 + math.log1p(len(neigh))
+                reach = a * p.hop_decay / (1.0 + math.log1p(len(neigh)))
+                if reach <= 0.01:        # weights are at most 1, so no gain can count
+                    continue
                 for n, w in neigh.items():
-                    gain = a * w * p.hop_decay / fan
+                    gain = reach * w
                     if gain > 0.01:
                         nxt[n] = nxt.get(n, 0.0) + gain
             if not nxt:
@@ -243,37 +288,30 @@ class CueGraph:
                 + 0.3 * math.log(max(1, trace.merged)))
 
     def score_traces(self, activation: dict[str, float], now: float,
-                     within: set[str] | None = None
-                     ) -> list[tuple[str, float, list[tuple[str, float]]]]:
+                     within: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Log posterior (unnormalised) of every trace holding an active cue.
+
+        Returns trace slots and their scores, best first. *within* limits the
+        result to those slots.
+        """
         if not self.traces or not activation:
-            return []
+            return np.empty(0, dtype=np.int64), np.empty(0)
         p = self.params
         lam = p.alpha / (1.0 - p.alpha)
         n = len(self.traces)
         avg_len = max(1.0, self._total_cue_entries / n)
-        # Walk the inverted index, so only cues a trace really has cost anything.
-        found: dict[str, tuple[float, list[tuple[str, float]]]] = {}
-        totals: dict[str, float] = {}
-        for c, a in sorted(activation.items(), key=lambda kv: kv[1], reverse=True):
+        weights = []
+        for c, a in activation.items():
             df = self.cues[c].df if c in self.cues else 0
             p_c = (df + 0.5) / (n + 1.0) / avg_len
-            for tid in self.index.get(c, ()):
-                if within is not None and tid not in within:
-                    continue
-                cues = self.traces[tid].cues
-                if tid not in totals:
-                    totals[tid] = sum(cues.values()) or 1.0
-                    found[tid] = (0.0, [])
-                s = cues.get(c)
-                if not s:
-                    continue
-                ll, matched = found[tid]
-                matched.append((c, a))
-                found[tid] = (ll + a * math.log1p(lam * s / totals[tid] / p_c), matched)
-        out = [(tid, ll + self.prior(self.traces[tid], now), matched)
-               for tid, (ll, matched) in found.items()]
-        out.sort(key=lambda x: x[1], reverse=True)
-        return out
+            weights.append((c, a, lam / p_c))
+        slots, ll = self._scores.log_likelihood(weights, self.index, self.traces)
+        if within is not None:
+            keep = np.isin(slots, within)
+            slots, ll = slots[keep], ll[keep]
+        scores = ll + self._scores.prior(slots, now, p)
+        best = np.argsort(-scores, kind="stable")
+        return slots[best], scores[best]
 
     def _hit(self, tid: str, prob: float, score: float, matched, via: str = "cue") -> Hit:
         t = self.traces[tid]
@@ -290,28 +328,32 @@ class CueGraph:
             query = {c: v / top for c, v in query.items()}
         a0 = self.match_cues(query)
         act = self.spread(a0)
-        scored = self.score_traces(act, now)
+        slots, scores = self.score_traces(act, now)
         temp = max(1e-6, p.temperature)
         p_null = 1.0
-        if scored:
+        if len(slots):
             # Whether anything matches is decided by the query alone.
-            top_score = max(scored[0][1], p.null_score)
+            top_score = max(float(scores[0]), p.null_score)
             z_null = math.exp((p.null_score - top_score) / temp)
-            p_null = z_null / (z_null + sum(math.exp((s - top_score) / temp) for _, s, _ in scored))
-        if scored and context:
+            p_null = z_null / (z_null + float(np.exp((scores - top_score) / temp).sum()))
+        if len(slots) and context:
             # Context (mood, negation) only re-ranks the memories that did match.
             for c, a in self.match_cues(context).items():
                 a0[c] = max(a0.get(c, 0.0), a * p.context_weight)
             act = self.spread(a0)
-            scored = self.score_traces(act, now, within={tid for tid, _, _ in scored})
+            slots, scores = self.score_traces(act, now, within=slots)
         activated = sorted(act.items(), key=lambda kv: kv[1], reverse=True)
-        if not scored:
+        if not len(slots):
             return RecallResult(query, activated[:20], [], 1.0)
 
-        weights = [math.exp((s - scored[0][1]) / temp) for _, s, _ in scored]
-        share = (1.0 - p_null) / sum(weights)
-        hits = [self._hit(tid, w * share, s, m)
-                for (tid, s, m), w in zip(scored[:limit], weights[:limit])]
+        weights = np.exp((scores - scores[0]) / temp)
+        probs = weights * ((1.0 - p_null) / weights.sum())
+        hits = []
+        for slot, prob, score in zip(slots[:limit].tolist(), probs[:limit].tolist(),
+                                     scores[:limit].tolist()):
+            tid = self._scores.ids[slot]
+            cues = self.traces[tid].cues
+            hits.append(self._hit(tid, prob, score, [(c, a) for c, a in activated if cues.get(c)]))
 
         if expand:
             seen = {h.id for h in hits}
@@ -403,6 +445,7 @@ class CueGraph:
 
     def decay_associations(self, factor: float, prune_below: float = 0.02) -> int:
         pruned = 0
+        self._changed_broadly()
         for a in list(self.assoc):
             row = self.assoc[a]
             for b in list(row):
@@ -479,9 +522,12 @@ class CueGraph:
                 self.index.setdefault(c, set()).add(keep_id)
                 self._total_cue_entries += 1
             keep.cues[c] = s
+            self._scores.drop_postings(c)
         keep.accesses, keep.merged, keep.importance = accesses, merged, importance
         keep.created = min(keep.created, drop.created)
         for oid, w in links.items():
             if oid != keep_id and oid in self.traces:
                 keep.links[oid] = max(keep.links.get(oid, 0.0), w)
                 self.traces[oid].links[keep_id] = keep.links[oid]
+        self._scores.sync(keep)
+        self._changed_broadly()

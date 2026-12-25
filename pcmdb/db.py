@@ -10,7 +10,7 @@
     db.forget_cue("alice")
     db.mql('RECALL "dinner with alice" LIMIT 3')
 
-Thread-safe; persisted as JSON + .npz, written atomically and throttled.
+Thread-safe; persisted as a JSON snapshot + .npz + an append-only change log.
 One process at a time can write to a directory (PCMDBLocked otherwise);
 others can open it with read_only=True. close() releases it.
 """
@@ -18,6 +18,7 @@ others can open it with read_only=True. close() releases it.
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 import logging
 import os
@@ -32,14 +33,15 @@ from .embed import HashEmbedder, default_threshold
 from .extract import (NEGATION, STOPWORDS, CueExtractor, make_gist, mentions,
                       normalize_label, statement_shape, time_cues, valence_of)
 from .lock import PCMDBReadOnly, StoreLock
-from .pcgm import CueGraph, PCGMParams
+from .pcgm import Changes, CueGraph, PCGMParams
 from .reconstruct import humanize_age, reconstruct
 from .types import Cue, Trace
 
 log = logging.getLogger("pcmdb")
 
 DAY = 86400.0
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+LOG_LIMIT = 4_000_000        # bytes of log always allowed before a new snapshot
 
 
 class PCMDB:
@@ -87,7 +89,9 @@ class PCMDB:
         self._last_consolidation: float | None = None
         self._dirty = False
         self._last_save = 0.0
-        self._save_cost = 0.0             # seconds the last save took
+        self._generation: str | None = None   # snapshot the log belongs to; None = write one
+        self._snapshot_size = 0
+        self._log_size = 0
         self._saved_vectors_rev = -1
         self._refresh_backup = False
         self.read_only = read_only
@@ -104,6 +108,7 @@ class PCMDB:
             except BaseException:
                 self._store_lock.release()
                 raise
+            self.graph.changes = self.graph.changes or Changes()
             atexit.register(self.close)
 
     # ── helpers ───────────────────────────────────────────────────
@@ -159,17 +164,14 @@ class PCMDB:
 
     def _touch(self) -> None:
         self._dirty = True
-        # A save rewrites the whole store, so big stores save less often: at
-        # most about 5% of the time goes into saving.
-        wait = max(self.autosave_seconds, 20 * self._save_cost) if self.autosave_seconds > 0 else 0
-        if self.path and time.time() - self._last_save >= wait:
+        if self.path and time.time() - self._last_save >= self.autosave_seconds:
             self._save()
 
     def _erase(self) -> None:
         """Save right after an explicit FORGET, and purge it from the backup too."""
         self._dirty = self._refresh_backup = True
         if self.path:
-            self._save()
+            self._save(snapshot=True)
 
     # ── STORE ─────────────────────────────────────────────────────
 
@@ -200,6 +202,7 @@ class PCMDB:
                         and CueGraph.same_statement(probe, old)):
                     old.accesses = (old.accesses + [now])[-20:]
                     old.importance = max(old.importance, importance)
+                    self.graph.changed(tid)
                     self._touch()
                     return tid
 
@@ -215,6 +218,7 @@ class PCMDB:
             last = self.graph.traces.get(self._last_id) if self._last_id else None
             if last is not None and now - last.created <= self.session_gap:
                 trace.prev, last.next = last.id, trace.id
+                self.graph.changed(last.id)
             self.graph.add_trace(trace, kinds, now)
             self._last_id = trace.id
             if len(self.graph.traces) > self.max_traces:
@@ -237,6 +241,7 @@ class PCMDB:
                     if h.via == "cue" and h.probability >= self.reinforce_threshold:
                         t = self.graph.traces[h.id]
                         t.accesses = (t.accesses + [now])[-20:]
+                        self.graph.changed(h.id)
                         touched = True
                 if touched:
                     self._touch()
@@ -278,6 +283,7 @@ class PCMDB:
                 ta.links[b] = tb.links[a] = w
                 if relation:
                     ta.meta.setdefault("relations", {})[b] = str(relation)
+                self.graph.changed(a, b)
             else:
                 la, lb = normalize_label(a), normalize_label(b)
                 if not la or not lb or la == lb:
@@ -352,7 +358,7 @@ class PCMDB:
             stats["traces_after"] = len(g.traces)
             self._dirty = True
             if self.path:
-                self._save()
+                self._save(snapshot=True)
             return stats
 
     def _evict(self, count: int, now: float) -> None:
@@ -477,37 +483,80 @@ class PCMDB:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _log_file(self) -> str:
+        return os.path.join(self.path, "pcmdb.log")
+
     def _files(self) -> tuple[str, str]:
         return os.path.join(self.path, "pcmdb.json"), os.path.join(self.path, "cue_vectors.npz")
 
-    def _save(self) -> None:
+    def _state(self) -> dict:
+        return {"last_id": self._last_id, "last_consolidation": self._last_consolidation}
+
+    def _save(self, snapshot: bool = False) -> None:
+        """Append what changed to the log, or fold everything into a new snapshot
+        when asked to, when the change is broad, or when the log outgrows it."""
         if self.read_only or self._closed:
             return
-        started = time.time()
+        try:
+            if (snapshot or self._generation is None or self.graph.changes.full
+                    or self._log_size > max(LOG_LIMIT, self._snapshot_size)):
+                self._write_snapshot()
+            else:
+                self._append_log()
+            self.graph.changes = Changes()
+            self._dirty = False
+        except OSError as e:         # stays dirty: retried on the next throttle window
+            self._generation = None  # the log may end mid-line, so start a new one
+            log.warning("could not save PCMDB at %s: %s", self.path, e)
+        self._last_save = time.time()
+
+    def _append_log(self) -> None:
+        """One line per save, holding the new state (not the operation) of each
+        changed item, so replaying it gives exactly what was in memory."""
+        g, ch = self.graph, self.graph.changes
+        entry = {
+            "generation": self._generation, "state": self._state(),
+            "traces": [g.traces[t].to_dict() for t in ch.traces if t in g.traces],
+            "removed": [t for t in ch.traces if t not in g.traces],
+            "cues": [g.cues[c].to_dict() for c in ch.cues if c in g.cues],
+            "assoc": [[a, b, round(g.assoc[a][b], 5)] for a, b in ch.pairs],
+        }
+        if not getattr(self.embedder, "cheap", False):
+            entry["vectors"] = {c: base64.b64encode(g.vectors[c].astype("<f4").tobytes()).decode()
+                                for c in ch.new_cues if c in g.vectors}
+        line = json.dumps(entry, ensure_ascii=False).encode("utf-8") + b"\n"
+        with open(self._log_file(), "ab") as f:
+            f.write(line)
+        self._log_size += len(line)
+
+    def _write_snapshot(self) -> None:
         main_file, vec_file = self._files()
         g = self.graph
         assoc = {a: {b: round(w, 5) for b, w in row.items() if a < b} for a, row in g.assoc.items()}
+        # Log lines name the snapshot they extend. If a crash leaves an old log
+        # next to a new snapshot, its lines no longer match and are ignored.
+        generation = uuid.uuid4().hex
         doc = {
             "version": FORMAT_VERSION,
+            "generation": generation,
             "embedder": self._embedder_name(),
-            "state": {"last_id": self._last_id, "last_consolidation": self._last_consolidation},
+            "state": self._state(),
             "cues": [c.to_dict() for c in g.cues.values()],
             "traces": [t.to_dict() for t in g.traces.values()],
             "assoc": {a: row for a, row in assoc.items() if row},
         }
-        try:
-            _atomic_write(main_file, json.dumps(doc, ensure_ascii=False).encode("utf-8"))
-            if self._saved_vectors_rev != g.vectors_rev:
-                self._save_vectors(vec_file)
-                self._saved_vectors_rev = g.vectors_rev
-            if self._refresh_backup:
-                _copy(main_file, main_file + ".bak")
-                self._refresh_backup = False
-            self._dirty = False
-        except OSError as e:         # stays dirty: retried on the next throttle window
-            log.warning("could not save PCMDB at %s: %s", self.path, e)
-        self._last_save = time.time()
-        self._save_cost = self._last_save - started
+        data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+        _atomic_write(main_file, data)
+        if os.path.exists(self._log_file()):
+            with open(self._log_file(), "wb"):
+                pass                 # emptied: the snapshot has it all
+        if self._saved_vectors_rev != g.vectors_rev:
+            self._save_vectors(vec_file)
+            self._saved_vectors_rev = g.vectors_rev
+        if self._refresh_backup:
+            _copy(main_file, main_file + ".bak")
+            self._refresh_backup = False
+        self._generation, self._snapshot_size, self._log_size = generation, len(data), 0
 
     def _save_vectors(self, vec_file: str) -> None:
         g = self.graph
@@ -559,6 +608,7 @@ class PCMDB:
                 except OSError as e:
                     log.warning("could not back up %s: %s", main_file, e)
 
+        intact, vectors = self._replay_log(doc)
         g = self.graph
         g.cues, g.traces, g.assoc = doc["cues"], doc["traces"], doc["assoc"]
         self._last_id = doc["state"].get("last_id")
@@ -573,6 +623,8 @@ class PCMDB:
             except Exception:
                 g.vectors = {}
         on_disk = set(g.vectors)
+        if doc["embedder"] == self._embedder_name():
+            g.vectors.update({c: v for c, v in vectors.items() if c in g.cues})
         for label in g.cues:
             if label not in g.vectors:
                 g.vectors[label] = np.asarray(self.embedder.encode(label), dtype=np.float32)
@@ -580,7 +632,53 @@ class PCMDB:
             del g.vectors[label]
         g._matrix = None
         self._saved_vectors_rev = g.vectors_rev if on_disk == set(g.vectors) else -1
+        self._snapshot_size = os.path.getsize(main_file) if os.path.exists(main_file) else 0
+        if intact and not self._dirty:
+            self._generation = doc["generation"]     # else the next save is a snapshot
+        else:
+            self._dirty = True
         self._last_save = time.time()
+
+    def _replay_log(self, doc: dict) -> tuple[bool, dict[str, np.ndarray]]:
+        """Apply the logged changes to a loaded snapshot. Returns whether the
+        whole log could be used, and the cue vectors it held."""
+        path, vectors = self._log_file(), {}
+        if not os.path.exists(path):
+            return True, vectors
+        with open(path, "rb") as f:
+            data = f.read()
+        self._log_size = len(data)
+        lines = data.split(b"\n")
+        torn = lines.pop()               # b"" unless a crash cut the last line short
+        for i, line in enumerate(lines):
+            try:
+                entry = json.loads(line)
+                if entry["generation"] != doc["generation"]:
+                    # Left over from an older snapshot, unless a backup is in use.
+                    if self._dirty and not self.read_only:
+                        _copy(path, f"{path}.corrupt-{time.time_ns()}")
+                    return False, vectors
+                traces = [Trace.from_dict(d) for d in entry["traces"]]
+                cues = [Cue.from_dict(d) for d in entry["cues"]]
+                pairs = [(a, b, float(w)) for a, b, w in entry["assoc"]]
+                removed, state = list(entry["removed"]), dict(entry["state"])
+                new_vectors = {c: np.frombuffer(base64.b64decode(v), dtype="<f4").astype(np.float32)
+                               for c, v in entry.get("vectors", {}).items()}
+            except _DAMAGED as e:
+                log.warning("%s is damaged at line %d (%s); later changes are lost", path, i + 1, e)
+                if not self.read_only:
+                    _copy(path, f"{path}.corrupt-{time.time_ns()}")
+                return False, vectors
+            doc["traces"].update((t.id, t) for t in traces)
+            for tid in removed:
+                doc["traces"].pop(tid, None)
+            doc["cues"].update((c.label, c) for c in cues)
+            for a, b, w in pairs:
+                doc["assoc"].setdefault(a, {})[b] = w
+                doc["assoc"].setdefault(b, {})[a] = w
+            doc["state"] = state
+            vectors.update(new_vectors)
+        return not torn, vectors
 
 
 _DAMAGED = (ValueError, KeyError, TypeError, AttributeError)
@@ -598,7 +696,7 @@ def _read_doc(path: str) -> dict:
     return {"cues": {d["label"]: Cue.from_dict(d) for d in doc["cues"]},
             "traces": {d["id"]: Trace.from_dict(d) for d in doc["traces"]},
             "assoc": assoc, "state": dict(doc.get("state") or {}),
-            "embedder": doc.get("embedder")}
+            "embedder": doc.get("embedder"), "generation": doc.get("generation")}
 
 
 def _json_safe(value):

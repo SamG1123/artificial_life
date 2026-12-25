@@ -13,7 +13,7 @@ A test (`test_pcmdb_does_not_depend_on_an_llm`) keeps it that way.
 
 | Layer | File | What it is |
 |---|---|---|
-| **PCGM**: Probabilistic Cue Graph Memory | `pcgm.py` | The research core. Memories are sparse sets of weighted cues in a graph. Recall is spreading activation plus Bayesian scoring; reconstruction is probabilistic pattern completion. No storage, no I/O. |
+| **PCGM**: Probabilistic Cue Graph Memory | `pcgm.py` | The research core. Memories are sparse sets of weighted cues in a graph. Recall is spreading activation plus Bayesian scoring (done in bulk by `scoring.py`); reconstruction is probabilistic pattern completion. No storage, no I/O. |
 | **PCMDB**: Probabilistic Cognitive Memory Database | `db.py`, `mql.py`, `reconstruct.py`, `extract.py`, `lock.py` | The database around the core: cue extraction, persistence, thread safety, consolidation, readable reconstruction output, and the Memory Query Language (MQL). |
 
 ## 1. PCGM: the original idea
@@ -99,9 +99,12 @@ with the context but were not mentioned (anticipated cues).
 | `FORGET` | By id, by cue ("forget everything about X", which also searches the stored text), or below a strength threshold. |
 | `PREDICT` | Anticipate memories and cues that are likely to matter next. |
 
-Storage is a JSON document plus an `.npz` file of cue vectors, written atomically
-and throttled. Each save rewrites the whole document, so large stores save less often
-(at most about 5% of the time); a crash can lose the changes since the last save. That's enough for one agent's memory (tens of thousands of traces).
+Storage is a JSON snapshot, an `.npz` file of cue vectors and an append-only log
+(`pcmdb.log`). A normal save appends only what changed, one line at a time. The log
+is folded into a new snapshot by `CONSOLIDATE`, by `FORGET`, and when it outgrows the
+snapshot. On start the snapshot is loaded and the log replayed; a line cut short by a
+crash is dropped. Saves are throttled, so a crash can lose the last few seconds.
+That's enough for one agent's memory (tens of thousands of traces).
 The graph and index are kept in plain dicts so a backend can be swapped later.
 
 **Safety.** One process at a time can write to a store (`lock.py`); others can open it

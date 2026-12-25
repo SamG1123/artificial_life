@@ -1,8 +1,10 @@
+import math
+import random
 import time
 
 import pytest
 
-from pcmdb import PCMDB, MQLError, PCMDBLocked, PCMDBReadOnly, mql
+from pcmdb import HashEmbedder, PCMDB, MQLError, PCMDBLocked, PCMDBReadOnly, mql
 from pcmdb.extract import CueExtractor, stem
 
 DAY = 86400.0
@@ -474,6 +476,162 @@ def test_metadata_json_cannot_hold_does_not_break_saving(tmp_path):
         mid = d.store("Alice likes pizza", now=T0, meta={"tags": {"a"}, 3: tmp_path})
     with PCMDB(str(tmp_path)) as d:
         assert d.get(mid)["meta"] == {"tags": ["a"], "3": str(tmp_path)}
+
+
+# ── bulk scoring gives the same answer as the formula ────────────
+
+def formula(g, act, now):
+    """DESIGN.md's log posterior, one trace at a time."""
+    p, n = g.params, len(g.traces)
+    lam, avg = p.alpha / (1 - p.alpha), max(1.0, sum(len(t.cues) for t in g.traces.values()) / n)
+    out = {}
+    for tid, t in g.traces.items():
+        if not set(act) & set(t.cues):
+            continue
+        total = sum(t.cues.values())
+        ll = sum(a * math.log1p(lam * t.cues[c] / total / ((g.cues[c].df + 0.5) / (n + 1) / avg))
+                 for c, a in act.items() if c in t.cues)
+        out[tid] = ll + g.prior(t, now)
+    return out
+
+
+def check_scores(d, rng, words, now):
+    g = d.graph
+    act = g.spread({w: rng.uniform(0.2, 1) for w in rng.sample(words, 4) if w in g.cues})
+    slots, scores = g.score_traces(act, now)
+    got = {g._scores.ids[s]: v for s, v in zip(slots.tolist(), scores.tolist())}
+    assert got == pytest.approx(formula(g, act, now), abs=1e-9)
+
+
+def random_life(d, rng, words, steps, check=lambda now: None):
+    """A random mix of every operation that changes the graph."""
+    now = T0
+    for step in range(steps):
+        now += rng.choice([20, 900, 40000])
+        ids = list(d.graph.traces)
+        op = rng.random()
+        if op < 0.6 or len(ids) < 5:
+            d.store(" ".join(rng.sample(words, rng.randint(2, 7))), now=now, importance=rng.random())
+        elif op < 0.8:
+            d.recall(" ".join(rng.sample(words, 2)), now=now)
+        elif op < 0.88:
+            d.associate(*rng.sample(ids, 2), weight=rng.random())
+        elif op < 0.93:
+            d.forget(rng.choice(ids))
+        elif op < 0.96:
+            d.forget_cue(rng.choice(words), drop_traces=rng.random() < 0.5)
+        else:
+            d.consolidate(now=now)
+        check(now)
+    return now
+
+
+WORDS = [a + b for a in ("lamp", "river", "stone", "cloud", "pepper", "violin")
+         for b in ("wort", "field", "mark", "horn", "bank")]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_bulk_scores_equal_the_formula_after_any_edits(seed):
+    rng = random.Random(seed)
+    d = PCMDB(None, max_traces=60)
+    random_life(d, rng, WORDS, 250, lambda now: d.graph.traces and check_scores(d, rng, WORDS, now))
+
+
+# ── change log ───────────────────────────────────────────────────
+
+def contents(d):
+    g = d.graph
+    return ({t: g.traces[t].to_dict() for t in g.traces}, {c: q.to_dict() for c, q in g.cues.items()},
+            {(a, b): round(w, 5) for a, row in g.assoc.items() for b, w in row.items()},
+            d._last_id, d._last_consolidation)
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("cheap", [True, False])
+def test_reloading_gives_back_exactly_what_was_in_memory(tmp_path, seed, cheap):
+    rng = random.Random(seed)
+    embedder = HashEmbedder()
+    embedder.cheap = cheap
+    with PCMDB(str(tmp_path), autosave_seconds=0, max_traces=40, embedder=embedder) as d:
+        d.autosave_seconds = 0.02 if seed % 2 else 0     # also log several changes per line
+        random_life(d, rng, WORDS, 150)
+        for i in range(3):
+            d.store(f"{WORDS[i]} {WORDS[i + 9]} brandnew{i}", now=T0 + 9e7 + i)
+        d.flush()
+        assert (tmp_path / "pcmdb.log").stat().st_size > 0
+        before, vectors = contents(d), dict(d.graph.vectors)
+    with PCMDB(str(tmp_path), embedder=embedder) as d:
+        after = contents(d)
+        assert list(after[0]) == list(before[0])        # dedupe looks at the latest ones
+        assert after[0] == before[0] and after[1] == before[1] and after[3:] == before[3:]
+        assert after[2] == pytest.approx(before[2], abs=2e-5)
+        assert set(d.graph.vectors) == set(vectors)
+        assert all((d.graph.vectors[c] == v).all() for c, v in vectors.items())
+
+
+def logged_store(path):
+    with PCMDB(str(path), autosave_seconds=0) as d:
+        for i, text in enumerate(["Alice likes pizza", "Bob plays chess", "Carol visited Paris"]):
+            d.store(text, now=T0 + i * DAY)
+    return path / "pcmdb.log"
+
+
+def test_saving_appends_instead_of_rewriting(tmp_path):
+    log_file = logged_store(tmp_path)
+    assert log_file.read_bytes().count(b"\n") == 2
+    snapshot = (tmp_path / "pcmdb.json").read_bytes()
+    with PCMDB(str(tmp_path), autosave_seconds=0) as d:
+        d.store("Dan bakes bread", now=T0 + 9 * DAY)
+    assert (tmp_path / "pcmdb.json").read_bytes() == snapshot
+
+
+def test_log_line_cut_short_by_a_crash_is_dropped(tmp_path):
+    log_file = logged_store(tmp_path)
+    log_file.write_bytes(log_file.read_bytes()[:-20])
+    for expected in (2, 3):
+        with PCMDB(str(tmp_path), autosave_seconds=0) as d:
+            assert d.stats()["traces"] == expected
+            d.store("Dan bakes bread", now=T0 + 9 * DAY)
+
+
+def test_damaged_log_line_keeps_a_copy(tmp_path):
+    log_file = logged_store(tmp_path)
+    bad = b"{oops\n" + log_file.read_bytes()
+    log_file.write_bytes(bad)
+    with PCMDB(str(tmp_path)) as d:
+        assert d.stats()["traces"] == 1
+    assert [f.read_bytes() for f in tmp_path.glob("pcmdb.log.corrupt-*")] == [bad]
+
+
+def test_old_log_beside_a_newer_snapshot_is_ignored(tmp_path):
+    log_file = logged_store(tmp_path)
+    old = log_file.read_bytes()
+    with PCMDB(str(tmp_path)) as d:
+        d.forget_cue("bob")
+    log_file.write_bytes(old)            # as if the crash came before it was emptied
+    with PCMDB(str(tmp_path)) as d:
+        assert d.stats()["traces"] == 2 and "bob" not in d.graph.cues
+
+
+def test_forget_also_empties_the_log(tmp_path):
+    logged_store(tmp_path)
+    with PCMDB(str(tmp_path)) as d:
+        d.forget_cue("carol")
+        for f in tmp_path.glob("pcmdb.*[!k]"):
+            assert b"carol" not in f.read_bytes().lower()
+
+
+def test_failed_append_is_recovered_by_the_next_save(tmp_path, monkeypatch):
+    with PCMDB(str(tmp_path), autosave_seconds=0) as d:
+        d.store("Alice likes pizza", now=T0)
+        with monkeypatch.context() as m:
+            def fail():
+                raise OSError("disk full")
+            m.setattr(d, "_append_log", fail)
+            d.store("Bob plays chess", now=T0 + DAY)
+        d.store("Carol visited Paris", now=T0 + 2 * DAY)
+    with PCMDB(str(tmp_path)) as d:
+        assert d.stats()["traces"] == 3
 
 
 # ── agent integration ────────────────────────────────────────────

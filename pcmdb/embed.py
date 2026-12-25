@@ -16,6 +16,7 @@ import numpy as np
 
 class HashEmbedder:
     backend = "hash-trigram"
+    cheap = True        # quicker to recompute than to store
 
     def __init__(self, dim: int = 512):
         self.dim = dim
