@@ -24,9 +24,7 @@ The brain replaces the simple goal-queue consumer. It doesn't just
 wait for commands — it observes, thinks, and decides what to do.
 """
 
-import os
 from config import GROQ_FAST_MODEL, GROQ_TEXT_MODEL, GROQ_VISION_MODEL
-import json
 import time
 import base64
 import threading
@@ -35,7 +33,7 @@ from io import BytesIO
 from queue import Empty, Full
 from enum import Enum, auto
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 from logging_config import get_logger
 from cognition import DialogueStateTracker
@@ -61,7 +59,13 @@ SLEEP_THRESHOLD = 20.0        # fall asleep when energy drops below this
 WAKE_THRESHOLD = 800.0         # fully rested — can wake naturally
 
 # Idle activities — how many idle cycles before attempting a timepass
-TIMEPASS_INTERVAL = 8          # ~40s at 5s tick
+TIMEPASS_INTERVAL = 8          # ~80s at a 10s tick
+BOREDOM_INTERVAL = 12          # ~2 min
+
+
+# First word of a reply to a permission question
+_YES = {"yes", "y", "yeah", "yep", "sure", "ok", "okay", "approve"}
+_NO = {"no", "n", "nope", "nah", "don't", "dont", "stop", "cancel", "never", "not"}
 
 
 class CognitiveState(Enum):
@@ -143,12 +147,13 @@ class CognitiveBrain:
         self.reward_engine = reward_engine
         self.idle_monitor = idle_monitor
         self.background_tasks = background_tasks
-        self.groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self.groq = make_client()
         self.local_fallback = LocalFallbackModel()
 
         self.state = CognitiveState.IDLE
         self.current_goal = None
-        self._idle_cycles = 0
+        self._idle_cycles = 0        # idle ticks since the last thought
+        self._idle_ticks = 0         # idle ticks since something last happened
         self._last_thought_time = 0
         self._last_observation = ""
         self._conversation_buffer: list[dict] = []  # sliding window of recent exchanges
@@ -156,6 +161,10 @@ class CognitiveBrain:
         self._lock = threading.Lock()
         self._last_speech_emotion: str | None = None
         self._input_event = threading.Event()
+        # The executor runs one goal at a time (user goals and scheduled goals share it).
+        self._executor_lock = threading.Lock()
+        # Set while ask_confirmation() waits: the reply belongs to it, not to the main loop.
+        self._awaiting_reply = False
 
         # Fatigue / energy system
         self._energy = MAX_ENERGY
@@ -165,13 +174,13 @@ class CognitiveBrain:
         self._scheduled_thread: threading.Thread | None = None
 
         # How many idle cycles before the AI has an autonomous thought
-        self.THOUGHT_INTERVAL = 6  # ~30 seconds at 5s tick
+        self.THOUGHT_INTERVAL = 6  # ~1 minute at a 10s tick
 
         # Periodic maintenance counters
         self._ticks_since_compression = 0
         self._ticks_since_improvement = 0
-        self.COMPRESSION_INTERVAL = 300    # compress every ~5 min at 5s tick
-        self.IMPROVEMENT_INTERVAL = 8640   # self-improve every ~12 hrs
+        self.COMPRESSION_INTERVAL = 300    # compress every ~50 min at a 10s tick
+        self.IMPROVEMENT_INTERVAL = 8640   # self-improve every ~24 hrs
 
         # State checkpoint (set externally by AgentController)
         self._checkpoint = None
@@ -312,6 +321,15 @@ class CognitiveBrain:
                 except Exception as e:
                     log.warning("Nightly training failed: %s", e)
 
+            # Dream (the engine decides when: rested a while, enough memories, cooldown)
+            if self.dream_engine:
+                self.dream_engine.mark_idle()     # also after a restart while asleep
+                try:
+                    if self.dream_engine.should_dream():
+                        self._dream_cycle()
+                except Exception as e:
+                    log.warning("Dreaming failed: %s", e)
+
             # Wake up naturally when fully rested
             if self._energy >= WAKE_THRESHOLD:
                 self._wake_up(reason="fully rested")
@@ -320,12 +338,13 @@ class CognitiveBrain:
         # 4. Idle state — observe, think, and do timepass activities
         if self.state == CognitiveState.IDLE:
             self._idle_cycles += 1
+            self._idle_ticks += 1
             self._energy = max(0, self._energy - ENERGY_COST_TICK)
 
             self._process_notifications()
 
             # Emit boredom after extended idling
-            if self.behavior and self._idle_cycles > 0 and self._idle_cycles % 12 == 0:
+            if self.behavior and self._idle_ticks % BOREDOM_INTERVAL == 0:
                 self.behavior.emotion.react("idle_long", "extended idle period")
 
             # Fall asleep when energy is depleted
@@ -341,8 +360,8 @@ class CognitiveBrain:
                 self._idle_cycles = 0
                 self._energy = max(0, self._energy - ENERGY_COST_THINK)
                 self._autonomous_think()
-            # Timepass activities when idle but not thinking
-            elif self._idle_cycles > 0 and self._idle_cycles % TIMEPASS_INTERVAL == 0:
+            # Timepass has its own counter: thinking resets _idle_cycles too early for it
+            if self._idle_ticks % TIMEPASS_INTERVAL == 0:
                 self._do_timepass()
 
                 # Opportunistic follow-up on unresolved dialogue items.
@@ -383,9 +402,17 @@ class CognitiveBrain:
         return True
 
     def _run_scheduled_goal(self, goal: str) -> None:
-        """Execute a scheduled goal on a background thread."""
+        """Execute a scheduled goal on a background thread, one goal at a time."""
         try:
-            self.executor.execute_goal(goal)
+            with self._executor_lock:
+                self._do_scheduled_goal(goal)
+        finally:
+            # Clear reference so the thread object can be garbage-collected
+            self._scheduled_thread = None
+
+    def _do_scheduled_goal(self, goal: str) -> None:
+        try:
+            self._run_executor(goal)
             success = self.executor.goal_completed
 
             # TaskAgent returns an answer (facts found, files written, why it failed).
@@ -413,14 +440,13 @@ class CognitiveBrain:
         except Exception as e:
             self.memory.add_event("action_result", f"Scheduled goal crashed: {goal} — {e}")
             log.error("Scheduled goal error: %s", e)
-        finally:
-            # Clear reference so the thread object can be garbage-collected
-            self._scheduled_thread = None
 
     # ── User input handling ──────────────────────────────────────────
 
     def _check_for_user_input(self):
         """Non-blocking check for user goals from the voice/intent pipeline."""
+        if self._awaiting_reply:
+            return None     # a scheduled goal asked a question: leave the answer for it
         try:
             return self.goal_queue.get_nowait()
         except Empty:
@@ -430,6 +456,7 @@ class CognitiveBrain:
         """Process user speech — decide whether to chat, act, or both."""
         self.memory.add_event("user_speech", user_input)
         log.info("User said: %s", user_input)
+        self._idle_ticks = 0
 
         if self.dialogue:
             self.dialogue.ingest_user(user_input)
@@ -640,10 +667,7 @@ Rules:
                 max_tokens=300,
                 temperature=0.6,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
             return result
 
         except Exception as e:
@@ -656,7 +680,43 @@ Rules:
 
     # ── Goal execution ───────────────────────────────────────────────
 
+    def _task_context(self, goal: str) -> str:
+        """What memory knows that could help with *goal*, for the executor's prompt."""
+        parts = []
+        try:
+            if hasattr(self.memory, "recall_context"):
+                related = self.memory.recall_context(goal, limit=3)
+                if related:
+                    parts.append(f"RELATED PAST EXPERIENCE:\n{related}")
+            if self.self_improver:
+                strategies = self.self_improver.get_context_for_llm()
+                if strategies:
+                    parts.append(f"LEARNED STRATEGIES:\n{strategies}")
+            if hasattr(self.memory, "get_projects_summary"):
+                projects = self.memory.get_projects_summary(3)
+                if projects:
+                    parts.append(projects)
+        except Exception as e:
+            log.warning("Could not collect task context: %s", e)
+        return "\n\n".join(parts)
+
+    def _run_executor(self, goal: str) -> None:
+        if getattr(self.executor, "accepts_context", False):
+            self.executor.execute_goal(goal, context=self._task_context(goal))
+        else:
+            self.executor.execute_goal(goal)
+
     def _execute_goal(self, goal: str):
+        """Run a goal, waiting first if a scheduled goal is using the executor."""
+        if not self._executor_lock.acquire(blocking=False):
+            self._say("I'll start on that as soon as the scheduled task is done.")
+            self._executor_lock.acquire()
+        try:
+            self._do_goal(goal)
+        finally:
+            self._executor_lock.release()
+
+    def _do_goal(self, goal: str):
         """Run a goal through the reasoning engine + executor."""
         self.state = CognitiveState.EXECUTING
         self.current_goal = goal
@@ -679,8 +739,9 @@ Rules:
         if self.skill_graph:
             skill_ctx = self.skill_graph.get_context_for_llm()
 
-        # Create a plan via the reasoning engine
-        if self.reasoning:
+        # Create a plan via the reasoning engine. TaskAgent plans for itself, so
+        # it gets the background directly (_run_executor) and this call is skipped.
+        if self.reasoning and not getattr(self.executor, "accepts_context", False):
             world_ctx = ""
             if self.world_state:
                 world_ctx = self.world_state.get_context_for_llm(10)
@@ -708,7 +769,7 @@ Rules:
                 f"{', '.join(s.action + ' ' + s.target for s in plan.steps[:5])}")
 
         try:
-            self.executor.execute_goal(goal)
+            self._run_executor(goal)
             success = self.executor.goal_completed
 
             # TaskAgent returns an answer (facts found, files written, why it failed).
@@ -780,6 +841,7 @@ Rules:
         self.state = CognitiveState.IDLE
         self.current_goal = None
         self._idle_cycles = 0
+        self._idle_ticks = 0
 
         # Release goal-focused attention
         if self.attention:
@@ -823,10 +885,7 @@ Output ONLY valid JSON."""
                 ],
                 max_tokens=150, temperature=0.3,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
 
             lesson = result.get("lesson", "")
             improvement = result.get("improvement", "")
@@ -911,6 +970,7 @@ Output ONLY valid JSON."""
         """Transition from IDLE to SLEEPING."""
         self.state = CognitiveState.SLEEPING
         self._idle_cycles = 0
+        self._idle_ticks = 0
         self._nightly_trained_this_sleep = False
         self.memory.add_event("system", "Falling asleep")
         log.info("Falling asleep... (energy: %.0f%%)", self._energy)
@@ -926,6 +986,7 @@ Output ONLY valid JSON."""
         was_sleeping = self.state == CognitiveState.SLEEPING
         self.state = CognitiveState.IDLE
         self._idle_cycles = 0
+        self._idle_ticks = 0
 
         if self.dream_engine:
             self.dream_engine.mark_active()
@@ -1096,7 +1157,7 @@ Output ONLY valid JSON."""
                     }],
                     max_tokens=40, temperature=0.9,
                 )
-                activity = resp.choices[0].message.content.strip()
+                activity = (resp.choices[0].message.content or "").strip() or activity
             except Exception:
                 pass
 
@@ -1240,10 +1301,7 @@ Rules:
                 max_tokens=200,
                 temperature=0.7,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
 
             thought = result.get("thought", "")
             if thought:
@@ -1336,7 +1394,8 @@ Rules:
                 }],
                 max_tokens=60, temperature=0.7,
             )
-            return resp.choices[0].message.content.strip()
+            text = (resp.choices[0].message.content or "").strip()
+            return text or f"I'm curious about something — let me {goal}"
         except Exception:
             return f"I'm curious about something — let me {goal}"
 
@@ -1396,7 +1455,7 @@ Rules:
                     max_tokens=100,
                     temperature=0.3,
                 )
-                description = resp.choices[0].message.content.strip()
+                description = (resp.choices[0].message.content or "").strip()
                 if window_info:
                     description = f"{window_info}\n{description}"
                 return description
@@ -1535,24 +1594,44 @@ Rules:
     def ask_confirmation(self, reason: str, timeout: float = 60.0) -> bool:
         """Ask the user to approve a risky action; wait for a yes/no reply.
 
-        Called from inside goal execution (the brain thread), so the user's
-        reply is still sitting on the goal queue and is consumed here.
+        Called from inside goal execution, on the brain thread or on a scheduled
+        goal's thread. While it waits, the main loop leaves the queue alone.
+        Only a reply given after the question counts: something the user said
+        earlier ("ok") must not approve it.
         """
-        self._say(f"I need your permission to {reason}. Say yes or no.")
-        print(f"\n[permission] {reason} -- reply yes or no", flush=True)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                reply = str(self.goal_queue.get(timeout=1.0)).strip().lower()
-            except Empty:
-                continue
-            approved = reply.split()[0].strip(".,!") in {"yes", "y", "yeah", "yep", "sure", "ok", "okay", "approve"} \
-                if reply else False
-            self.memory.add_event("user_speech", reply)
-            self._say("Okay, doing it." if approved else "Okay, I won't.")
-            return approved
-        self._say("No answer, so I skipped that step.")
-        return False
+        put_back = []
+        self._awaiting_reply = True
+        try:
+            while True:
+                try:
+                    put_back.append(self.goal_queue.get_nowait())
+                except Empty:
+                    break
+            self._say(f"I need your permission to {reason}. Say yes or no.")
+            print(f"\n[permission] {reason} -- reply yes or no", flush=True)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    message = self.goal_queue.get(timeout=min(1.0, max(0.05, deadline - time.time())))
+                except Empty:
+                    continue
+                words = str(message).lower().replace("\u2019", "'").split()
+                first = words[0].strip(".,!?") if words else ""
+                approved = first in _YES
+                if not approved and first not in _NO:
+                    put_back.append(message)       # not an answer: handle it as a request later
+                self.memory.add_event("user_speech", str(message))
+                self._say("Okay, doing it." if approved else "Okay, I won't.")
+                return approved
+            self._say("No answer, so I skipped that step.")
+            return False
+        finally:
+            for message in put_back:
+                try:
+                    self.goal_queue.put_nowait(message)
+                except Full:
+                    log.warning("Dropped a queued message: %s", message)
+            self._awaiting_reply = False
 
     def receive_user_message(self, text: str):
         """Called externally when user speaks — queues it for processing."""

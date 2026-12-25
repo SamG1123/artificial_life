@@ -254,7 +254,7 @@ class AgentGUI:
             listening = "Awake" if not self.agent.ears.sleep else "Sleeping"
             self._status_labels["Listening"].configure(text=listening)
             try:
-                emo = self.agent.behavior.emotion.dominant_emotion()
+                emo = self.agent.behavior.emotion.dominant()
                 self._status_labels["Emotion"].configure(text=emo or "neutral")
             except Exception:
                 self._status_labels["Emotion"].configure(text="—")
@@ -294,8 +294,7 @@ class AgentGUI:
 
             # Run YOLO detection
             try:
-                boxes = self.agent.eyes.get_boxes(frame)
-                labels = self.agent.eyes.get_labels(frame)
+                boxes, labels = self.agent.eyes.detect(frame)
                 for i, (x1, y1, x2, y2) in enumerate(boxes):
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                     if i < len(labels):

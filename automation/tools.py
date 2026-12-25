@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Callable
 
+from automation import guards
+from automation.guards import redact
 from decision.safety import SafetyValidator, SafetyVerdict
 from logging_config import get_logger
 
@@ -31,59 +33,6 @@ log = get_logger("tools")
 MAX_RESULT_CHARS = 6000      # default cap on what a tool returns to the model
 HARD_RESULT_CHARS = 20000    # cap even when a tool is asked for more (max_chars)
 SHELL_TIMEOUT = 60
-
-# Shell commands whose first word is in this set only read state, so they run
-# without asking. Anything else needs confirmation; destructive patterns are
-# blocked outright by SafetyValidator.
-_READ_ONLY_COMMANDS = {
-    "dir", "ls", "get-childitem", "gci", "type", "cat", "get-content", "gc",
-    "echo", "write-output", "get-date", "date", "whoami", "hostname",
-    "ipconfig", "get-process", "tasklist", "systeminfo", "where", "where.exe",
-    "get-command", "test-path", "get-item", "get-itemproperty", "select-string",
-    "findstr", "ping", "get-location", "pwd", "resolve-path", "measure-object",
-    "get-ciminstance", "get-wmiobject", "get-service", "get-volume", "get-psdrive",
-    "get-netipaddress", "get-computerinfo", "get-clipboard", "nslookup", "git",
-}
-# Commands that may follow a pipe without changing anything.
-_PIPE_FILTERS = {
-    "select-object", "select", "sort-object", "sort", "where-object", "where", "?",
-    "format-table", "ft", "format-list", "fl", "format-wide", "measure-object", "measure",
-    "out-string", "convertto-json", "convertto-csv", "group-object", "group", "findstr",
-    "select-string",
-}
-# A Verb-Noun cmdlet anywhere in the command must use one of these verbs.
-_READ_ONLY_VERBS = {"get", "select", "sort", "where", "format", "measure", "test", "resolve",
-                    "convertto", "convertfrom", "compare", "group", "find", "search", "show"}
-_READ_ONLY_CMDLETS = {"write-output", "out-string"}
-# git is read-only only for these sub-commands.
-_GIT_READ_ONLY = re.compile(r"^git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)\b", re.IGNORECASE)
-_FORBIDDEN = re.compile(r"[;&>]|`|::|\.\w+\s*\(")   # chaining, redirects, .NET / method calls
-
-
-def _is_read_only(command: str) -> bool:
-    """True only if every part of a (piped) command just reads state."""
-    cmd = re.sub(r"'[^']*'", "''", command.strip())     # ignore single-quoted literals
-    if not cmd or _FORBIDDEN.search(cmd):
-        return False
-    allowed_heads = _READ_ONLY_COMMANDS | _PIPE_FILTERS
-    for i, segment in enumerate(cmd.split("|")):
-        words = segment.strip().lstrip("(").split()
-        if not words:
-            return False
-        head = words[0].lower()
-        if head not in (_READ_ONLY_COMMANDS if i == 0 else allowed_heads):
-            return False
-        if head == "git" and not (_GIT_READ_ONLY.match(segment.strip()) and
-                                  not re.search(r"\bbranch\s+-[dD]\b", segment)):
-            return False
-    for verb, noun in re.findall(r"(?<![\w$-])([A-Za-z]+)-([A-Za-z]{2,})", cmd):
-        if verb.lower() not in _READ_ONLY_VERBS and f"{verb}-{noun}".lower() not in _READ_ONLY_CMDLETS:
-            return False
-    for word in re.findall(r"\{\s*([A-Za-z][\w.-]*)", cmd):  # first command inside { } blocks
-        if word.lower() not in allowed_heads:
-            return False
-    return True
-
 
 # Models sometimes wrap commands in `powershell -Command "..."`; we already run in PowerShell.
 _PS_WRAPPER = re.compile(r'^\s*(powershell|pwsh)(\.exe)?\s+(-\w+\s+)*-c(ommand)?\s+(?P<q>["\']?)(?P<cmd>.*)(?P=q)\s*$',
@@ -111,22 +60,6 @@ if (el.form) { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(
 for (const t of ['keydown', 'keypress', 'keyup'])
   el.dispatchEvent(new KeyboardEvent(t, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
 """
-
-
-# Secrets that can show up in window titles, files or pages. Tool results go
-# to a remote LLM, so these are masked first.
-_SECRETS = re.compile(
-    r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"                       # AWS access key IDs
-    r"|\b(gsk|sk|sk-proj|sk-ant)[-_][A-Za-z0-9_\-]{20,}"  # Groq / OpenAI / Anthropic keys
-    r"|\bgh[pousr]_[A-Za-z0-9]{30,}\b"                    # GitHub tokens
-    r"|\bxox[abposr]-[A-Za-z0-9\-]{10,}"                   # Slack tokens
-    r"|\bAIza[0-9A-Za-z_\-]{35}\b"                        # Google API keys
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-)
-
-
-def redact(text: str) -> str:
-    return _SECRETS.sub("[secret hidden]", text)
 
 
 def _truncate(text: str, limit: int = MAX_RESULT_CHARS) -> str:
@@ -169,6 +102,7 @@ class ToolBox:
         self._ocr = None
         self._groq = None
         self._office = None
+        self._saw_secrets = False    # a secret file was read during this task
         self.tools: dict[str, Tool] = {t.name: t for t in self._build()}
 
     @property
@@ -192,6 +126,10 @@ class ToolBox:
         "office": "read/write Excel cells and Word document text directly",
     }
 
+    def start_task(self) -> None:
+        """Forget per-task safety state."""
+        self._saw_secrets = False
+
     def schemas(self, groups: set[str] | None = None) -> list[dict]:
         """All tools, or the core tools plus the named groups."""
         if groups is None:
@@ -205,7 +143,10 @@ class ToolBox:
             return SafetyVerdict.BLOCK, f"unknown tool '{name}'"
         if tool.check is None:
             return SafetyVerdict.ALLOW, ""
-        return tool.check(**args)
+        try:
+            return tool.check(**args)
+        except Exception as e:      # never run something that could not be checked
+            return SafetyVerdict.BLOCK, f"could not check this call: {type(e).__name__}: {e}"
 
     def run(self, name: str, args: dict) -> str:
         tool = self.tools[name]
@@ -233,11 +174,13 @@ class ToolBox:
     def _check_shell(self, command: str = "", **_) -> tuple[SafetyVerdict, str]:
         command = _unwrap_shell(command)
         verdict, _risk, reason = self.safety.validate(
-            {"action": "run_command", "command": command.replace(";", " ").replace("|", " ")}
+            {"action": "run_command", "command": re.sub(r"[;|\r\n`]+", " ", command)}
         )
         if verdict == SafetyVerdict.BLOCK:
             return verdict, reason
-        if _is_read_only(command):
+        if guards.is_read_only(command):
+            if guards.reads_secrets(command):
+                return SafetyVerdict.CONFIRM, f"read something that may contain secrets: {command}"
             return SafetyVerdict.ALLOW, ""
         return SafetyVerdict.CONFIRM, f"run shell command: {command}"
 
@@ -246,11 +189,97 @@ class ToolBox:
         if os.path.exists(full):
             verb = "append to" if mode == "append" else "overwrite"
             return SafetyVerdict.CONFIRM, f"{verb} existing file {full}"
+        if guards.autorun_path(full):
+            return SafetyVerdict.CONFIRM, f"create {full}, which can run by itself later"
         return SafetyVerdict.ALLOW, ""
 
-    def _check_keys(self, keys: list | str = "", **_) -> tuple[SafetyVerdict, str]:
-        keys = [keys] if isinstance(keys, str) else list(keys)
+    def _check_read(self, path: str = "", **_) -> tuple[SafetyVerdict, str]:
+        if guards.sensitive_path(path):
+            return SafetyVerdict.CONFIRM, f"read {path}, which may contain passwords or keys"
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_open_app(self, name: str = "", **_) -> tuple[SafetyVerdict, str]:
+        risk = guards.launch_risk(name)
+        return (SafetyVerdict.CONFIRM, risk) if risk else (SafetyVerdict.ALLOW, "")
+
+    def _check_outgoing(self, text: str, what: str) -> tuple[SafetyVerdict, str]:
+        """Text that leaves this computer (an address, a search, a web form)."""
+        if guards.carries_secret(text):
+            return SafetyVerdict.BLOCK, f"{what} contains a password or key"
+        if self._saw_secrets:
+            return SafetyVerdict.CONFIRM, (f"send data to the web after reading a file with secrets "
+                                           f"({what}: {text[:150]})")
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_open_url(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        # Same rule as open_url: without a scheme, only an existing file is opened as a file.
+        is_file = os.path.exists(os.path.expanduser(url)) or guards._scheme(url) or re.match(r"^[A-Za-z]:", url)
+        risk = guards.launch_risk(url) if is_file else ""
+        if risk:
+            return SafetyVerdict.CONFIRM, risk
+        return self._check_outgoing(url, "the address")
+
+    def _check_fetch(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        verdict, reason = self._check_outgoing(url, "the address")
+        if verdict != SafetyVerdict.ALLOW:
+            return verdict, reason
+        if guards.is_private_host(url):
+            return SafetyVerdict.CONFIRM, f"open an address on this computer or local network: {url[:150]}"
+        if guards.long_url(url):
+            return SafetyVerdict.CONFIRM, f"open an unusually long address: {url[:200]}..."
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_browser_open(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        if url.strip().lower().startswith(("file:", "view-source:")):
+            return SafetyVerdict.CONFIRM, f"open a local file in the browser: {url[:150]}"
+        verdict, reason = self._check_outgoing(url, "the address")
+        if verdict == SafetyVerdict.ALLOW and guards.long_url(url):
+            return SafetyVerdict.CONFIRM, f"open an unusually long address: {url[:200]}..."
+        return verdict, reason
+
+    def _check_search(self, query: str = "", **_) -> tuple[SafetyVerdict, str]:
+        return self._check_outgoing(query, "the search")
+
+    def _check_browser_type(self, text: str = "", **_) -> tuple[SafetyVerdict, str]:
+        return self._check_outgoing(text, "the text")
+
+    def _is_terminal(self, window: str) -> bool:
+        """Is this window (or the front one, for 'any') a console or the Run dialog?"""
+        title, cls = window or "", ""
+        if title.lower() in ("", "any"):
+            title = self._active_window()
+        try:
+            win = self._find_window(title)
+            if win is not None:
+                title = win.window_text()
+                cls = win.class_name()
+        except Exception as e:
+            log.debug("window lookup for the safety check failed: %s", e)
+        return guards.is_terminal(window, cls) or guards.is_terminal(title, cls)
+
+    def _check_type(self, text: str = "", window: str = "", **_) -> tuple[SafetyVerdict, str]:
+        # Text typed into a terminal is a command, so it can't skip the shell checks.
+        if self._is_terminal(window):
+            verdict, reason = self._check_shell(command=text)
+            if verdict == SafetyVerdict.BLOCK and text.strip():
+                return verdict, reason
+            return SafetyVerdict.CONFIRM, f"type into the terminal '{window}': {text}"
+        return SafetyVerdict.ALLOW, ""
+
+    @staticmethod
+    def _split_keys(keys: list | str) -> list[str]:
+        """['ctrl+s'], 'ctrl+s' and ['Ctrl', 'S'] all mean ['ctrl', 's']."""
+        out: list[str] = []
+        for key in ([keys] if isinstance(keys, str) else list(keys)):
+            key = str(key).lower()
+            out += [key] if len(key) <= 1 else [p.strip() for p in key.split("+") if p.strip()]
+        return out
+
+    def _check_keys(self, keys: list | str = "", window: str = "", **_) -> tuple[SafetyVerdict, str]:
+        keys = self._split_keys(keys)
         verdict, _risk, reason = self.safety.validate({"action": "hotkey", "keys": keys})
+        if verdict == SafetyVerdict.ALLOW and self._is_terminal(window):
+            return SafetyVerdict.CONFIRM, f"press {'+'.join(keys)} in the terminal '{window}'"
         return verdict, reason
 
     # ── tool definitions ──────────────────────────────────────────
@@ -268,9 +297,9 @@ class ToolBox:
                  _params({"command": s, "timeout_seconds": i}, ["command"]),
                  self.run_shell, self._check_shell),
             Tool("open_app", "Open a desktop application by name, e.g. 'notepad', 'calculator', 'spotify'.",
-                 _params({"name": s}, ["name"]), self.open_app),
+                 _params({"name": s}, ["name"]), self.open_app, self._check_open_app),
             Tool("open_url", "Open a URL or file in the user's default browser/app (not controllable afterwards).",
-                 _params({"url": s}, ["url"]), self.open_url),
+                 _params({"url": s}, ["url"]), self.open_url, self._check_open_url),
             Tool("get_clipboard", "Read the clipboard text.", _params({}), self.get_clipboard),
             Tool("set_clipboard", "Put text on the clipboard.", _params({"text": s}, ["text"]), self.set_clipboard),
             Tool("wait", "Pause for a few seconds (max 15), e.g. while an app loads.",
@@ -278,7 +307,7 @@ class ToolBox:
             # Files
             Tool("list_dir", "List files in a folder. Supports glob patterns like '*.pdf'.",
                  _params({"path": s, "pattern": s}), self.list_dir),
-            Tool("read_file", "Read a text file.", _params({"path": s, "max_chars": i}, ["path"]), self.read_file),
+            Tool("read_file", "Read a text file.", _params({"path": s, "max_chars": i}, ["path"]), self.read_file, self._check_read),
             Tool("write_file",
                  "Write text to a file. mode is 'overwrite' (default) or 'append'. Creates folders as needed.",
                  _params({"path": s, "content": s, "mode": {"type": "string", "enum": ["overwrite", "append"]}},
@@ -286,21 +315,22 @@ class ToolBox:
                  self.write_file, self._check_write),
             # Web (no browser)
             Tool("web_search", "Search the web. Returns titles, URLs and snippets.",
-                 _params({"query": s, "num_results": i}, ["query"]), self.web_search),
+                 _params({"query": s, "num_results": i}, ["query"]), self.web_search, self._check_search),
             Tool("fetch_url", "Download a web page and return its readable text.",
-                 _params({"url": s, "max_chars": i}, ["url"]), self.fetch_url),
+                 _params({"url": s, "max_chars": i}, ["url"]), self.fetch_url, self._check_fetch),
             # Browser (Selenium-controlled Chrome)
             Tool("browser_open", "Open a URL in the controlled Chrome browser and return the page's elements.",
-                 _params({"url": s}, ["url"]), self.browser_open),
+                 _params({"url": s}, ["url"]), self.browser_open, self._check_browser_open),
             Tool("browser_search", "Google-search in the controlled browser and return the results page.",
-                 _params({"query": s}, ["query"]), self.browser_search),
+                 _params({"query": s}, ["query"]), self.browser_search, self._check_search),
             Tool("browser_read", "Return the current browser page: URL, title, numbered elements and text.",
                  _params({}), self.browser_read),
             Tool("browser_click", "Click an element by its number from the last browser_read/browser_open.",
                  _params({"element_id": i}, ["element_id"]), self.browser_click),
             Tool("browser_type",
                  "Type into the browser. Give element_id to click an input first; submit=true presses Enter.",
-                 _params({"text": s, "element_id": i, "submit": b}, ["text"]), self.browser_type),
+                 _params({"text": s, "element_id": i, "submit": b}, ["text"]), self.browser_type,
+                 self._check_browser_type),
             Tool("browser_press", "Press a key in the browser (Enter, Tab, Escape, ArrowDown...).",
                  _params({"key": s}, ["key"]), self.browser_press),
             Tool("browser_scroll", "Scroll the browser page 'up' or 'down'.",
@@ -323,10 +353,10 @@ class ToolBox:
             Tool("type_text",
                  "Type text with the keyboard. `window` (part of a window title from list_windows) is "
                  "focused first; typing is refused if that window can't be brought to the front.",
-                 _params({"text": s, "window": s}, ["text", "window"]), self.type_text),
+                 _params({"text": s, "window": s}, ["text", "window"]), self.type_text, self._check_type),
             Tool("press_keys",
                  "Press a key or combination, e.g. ['enter'], ['ctrl','s']. `window` is focused first. "
-                 "Use window='any' only for system-wide shortcuts such as ['win','r'].",
+                 "Use window='any' only for system-wide shortcuts such as ['win','d'].",
                  _params({"keys": {"type": "array", "items": s}, "window": s}, ["keys", "window"]),
                  self.press_keys, self._check_keys),
             Tool("list_windows", "List open windows (titles). Use instead of alt-tab.",
@@ -351,7 +381,7 @@ class ToolBox:
                  "fields; use type_text only for free typing where the cursor already is. "
                  "submit=true presses Enter afterwards.",
                  _params({"window": s, "text": s, "control_id": i, "name": s, "submit": b},
-                         ["window", "text"]), self.set_text),
+                         ["window", "text"]), self.set_text, self._check_type),
             Tool("scroll",
                  "Scroll a desktop window (or one of its controls, by number from window_controls) "
                  "with the mouse wheel. amount = notches (default 5).",
@@ -416,6 +446,8 @@ class ToolBox:
 
     def run_shell(self, command: str, timeout_seconds: int = SHELL_TIMEOUT) -> str:
         command = _unwrap_shell(command)
+        if guards.reads_secrets(command):
+            self._saw_secrets = True
         timeout = max(1, min(int(timeout_seconds or SHELL_TIMEOUT), 300))
         if os.name == "nt":
             argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -493,7 +525,8 @@ class ToolBox:
                 os.startfile(target)          # shortcut, .exe path, URI or registered alias
                 launched = True
             except OSError:
-                res = subprocess.run(["powershell", "-NoProfile", "-Command", "Start-Process", name],
+                quoted = "'" + re.sub("(['\u2018-\u201b])", r"\1\1", name) + "'"    # one literal, not code
+                res = subprocess.run(["powershell", "-NoProfile", "-Command", f"Start-Process -FilePath {quoted}"],
                                      capture_output=True, text=True, timeout=20)
                 launched = res.returncode == 0
             if not launched:                  # last resort: Start-menu search (slow)
@@ -573,6 +606,8 @@ class ToolBox:
 
     def read_file(self, path: str, max_chars: int = 8000) -> str:
         full = os.path.abspath(os.path.expanduser(path))
+        if guards.sensitive_path(path):
+            self._saw_secrets = True
         with open(full, "r", encoding="utf-8", errors="replace") as f:
             text = f.read()
         return _truncate(text, max(100, min(int(max_chars or 8000), 20000)))
@@ -1265,7 +1300,7 @@ class ToolBox:
             ok, msg = self._focus(window)
             if not ok:
                 return f"ERROR: keys not pressed: {msg}"
-        keys = [keys] if isinstance(keys, str) else [str(k).lower() for k in keys]
+        keys = self._split_keys(keys)
         if len(keys) == 1:
             pag.press(keys[0])
         else:
@@ -1275,10 +1310,10 @@ class ToolBox:
 
     def look_at_screen(self, question: str) -> str:
         import pyautogui as pag
-        from groq import Groq
+        from llm import make_client
         from config import GROQ_VISION_MODEL
         if self._groq is None:
-            self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+            self._groq = make_client()
         img = pag.screenshot()
         w, h = img.size
         img.thumbnail((1280, 1280))

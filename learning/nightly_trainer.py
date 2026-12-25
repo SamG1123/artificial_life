@@ -20,11 +20,10 @@ old entries.
 
 import os
 from config import GROQ_FAST_MODEL
-import json
 import time
 from threading import Lock
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 
 from memory.compressed_storage import save_json, load_json, migrate_if_needed
@@ -59,7 +58,7 @@ class NightlyTrainer:
             "total_kg_relations": 0,
         })
 
-        self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self._groq = make_client()
 
     # ── Main entry point (called from brain during sleep) ────────
 
@@ -221,10 +220,7 @@ Rules:
                 max_tokens=500,
                 temperature=0.3,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
             if isinstance(result, list):
                 return result
             return []

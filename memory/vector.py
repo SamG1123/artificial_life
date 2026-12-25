@@ -16,6 +16,7 @@ Characteristics:
   * Supports future swap to FAISS, Annoy, or any ANN backend
 """
 
+import atexit
 import os
 import time
 import threading
@@ -105,7 +106,8 @@ class VectorMemory:
         }
     """
 
-    def __init__(self, store_dir: str, capacity: int = DEFAULT_CAPACITY):
+    def __init__(self, store_dir: str, capacity: int = DEFAULT_CAPACITY,
+                 autosave_seconds: float = 5.0):
         self._file = os.path.join(store_dir, "vectors.npz")
         self._meta_file = os.path.join(store_dir, "vectors_meta.npy")
         self._capacity = capacity
@@ -114,7 +116,14 @@ class VectorMemory:
         # In-memory store: {id → item_dict}
         self._items: dict[str, dict] = {}
         self._embedder = LocalTextEmbedder()
+        # Saving rewrites the whole store, so changes are written at most every
+        # few seconds, and once more by flush() at exit.
+        self._autosave_seconds = autosave_seconds
+        self._save_lock = threading.Lock()
+        self._dirty = False
+        self._last_save = 0.0
         self._load()
+        atexit.register(self.flush)
 
     # ── Store ────────────────────────────────────────────────────
 
@@ -143,7 +152,7 @@ class VectorMemory:
         with self._lock:
             self._items[item_id] = item
             self._enforce_capacity()
-        self._save()
+        self._touch()
 
     def store_text(
         self,
@@ -262,7 +271,7 @@ class VectorMemory:
         with self._lock:
             removed = self._items.pop(item_id, None) is not None
         if removed:
-            self._save()
+            self._touch()
         return removed
 
     # ── Stats ────────────────────────────────────────────────────
@@ -303,11 +312,25 @@ class VectorMemory:
 
     # ── Persistence ──────────────────────────────────────────────
 
+    def _touch(self) -> None:
+        self._dirty = True
+        if time.time() - self._last_save >= self._autosave_seconds:
+            self._save()
+
+    def flush(self) -> None:
+        """Write unsaved changes now."""
+        if self._dirty:
+            self._save()
+
     def _save(self) -> None:
         """Save embeddings + metadata to disk."""
+        with self._save_lock:       # two threads must not write the files at once
+            self._last_save = time.time()
+            self._dirty = False
+            self._write()
+
+    def _write(self) -> None:
         with self._lock:
-            if not self._items:
-                return
             ids = list(self._items.keys())
             embeddings = np.array(
                 [self._items[k]["embedding"] for k in ids], dtype=np.float32
@@ -326,6 +349,7 @@ class VectorMemory:
             np.savez_compressed(self._file, embeddings=embeddings)
             np.save(self._meta_file, meta, allow_pickle=True)
         except Exception as e:
+            self._dirty = True       # try again on the next change or at exit
             print(f"[VectorMemory] Save failed: {e}")
 
     def _load(self) -> None:

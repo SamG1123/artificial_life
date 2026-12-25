@@ -137,16 +137,25 @@ def test_unwrap_shell():
 
 
 def test_brain_ask_confirmation_reads_reply_from_queue():
+    from threading import Timer
+
     from brain import CognitiveBrain
 
     said = []
     fake = SimpleNamespace(goal_queue=Queue(), _say=said.append,
                            memory=SimpleNamespace(add_event=lambda *a: None))
-    fake.goal_queue.put("yes please")
+    Timer(0.2, fake.goal_queue.put, ["yes please"]).start()     # replies come after the question
     assert CognitiveBrain.ask_confirmation(fake, "delete temp files", timeout=2) is True
-    fake.goal_queue.put("no")
+    Timer(0.2, fake.goal_queue.put, ["no"]).start()
     assert CognitiveBrain.ask_confirmation(fake, "delete temp files", timeout=2) is False
     assert CognitiveBrain.ask_confirmation(fake, "delete temp files", timeout=1.5) is False  # no reply
+
+
+def test_background_is_given_before_the_task(toolbox):
+    agent = make_agent(toolbox, [_resp(calls=[_call("finish", {"answer": "done", "success": True})])])
+    agent.execute_goal("tidy up", context="LEARNED STRATEGIES: use the shell")
+    messages = agent.client.requests[0]["messages"]
+    assert "use the shell" in messages[1]["content"] and messages[2] == {"role": "user", "content": "tidy up"}
 
 
 def test_rate_limit_switches_to_fallback_model(toolbox):

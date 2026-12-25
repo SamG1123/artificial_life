@@ -64,12 +64,14 @@ What it can use (`automation/tools.py`):
 
 Safety (every action is checked before it runs):
 
-- **Runs immediately:** read-only shell commands (`Get-ChildItem`, `git status`, `Get-PSDrive C | Select-Object ...`), reading files, creating new files, web lookups, GUI actions.
-- **Asks you first:** any other shell command, overwriting or appending to an existing file. `--yes` approves these automatically.
-- **Always blocked:** destructive commands (`rm -rf`, `Remove-Item -Recurse`, `format C:`, `shutdown`, `Stop-Process`...) and dangerous hotkeys (`Win+L`, `Alt+F4`).
+- **Runs immediately:** read-only shell commands (`Get-ChildItem`, `git status`, `Get-PSDrive C | Select-Object ...`), reading ordinary files, creating new files, web lookups, GUI actions.
+- **Asks you first:** any other shell command, overwriting or appending to an existing file, opening a script or a program by its path, typing or pressing keys in a terminal or the Run dialog, reading files that usually hold secrets (`.env`, SSH keys...), and local-network addresses. After it has read such a file, everything it sends to the web asks too, until the task ends. `--yes` approves all of these automatically, so use it only for tasks you trust.
+- **Always blocked:** destructive commands (`rm -rf`, `Remove-Item -Recurse`, `format C:`, `shutdown`, `Stop-Process`...) dangerous hotkeys (`Win+L`, `Alt+F4`), and web addresses or searches containing a known key.
 - Typing and key presses must name their target window; the agent refuses to type if it can't bring that window to the front.
 - Every tool call and its result is logged to `logs/task_agent.log`.
-- Closing a window, clicking an Exit/Quit menu item, saving over an existing Office file and replacing a Word document's text all ask first. Secrets (AWS keys, API keys, tokens, private keys) are masked in every tool result before it reaches the model.
+- Closing a window, clicking an Exit/Quit menu item, saving over an existing Office file and replacing a Word document's text all ask first. Secrets (AWS keys, API keys, tokens, private keys, `NAME_KEY=value` lines) are masked in every tool result before it reaches the model.
+
+These checks catch mistakes and simple tricks; they are not a sandbox. Clicking around in apps can still have side effects, so watch it on tasks that matter.
 
 Speed: on Groq's free tier (8,000 tokens a minute) a step can wait for the quota, so a desktop task takes 1–3 minutes. Browser and Office tools are only sent to the model when the task mentions them (`enable_tools` loads them mid-task), and gpt-oss runs with low reasoning effort (`AGENT_REASONING_EFFORT=medium` for harder tasks). `AGENT_MAX_STEPS` sets the step limit (default 40).
 
@@ -111,9 +113,11 @@ $env:GROQ_AGENT_MODEL = "openai/gpt-oss-120b"   # drives run_task.py
 ### Running tests
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements-test.txt   # small set, enough for the unit tests
 pytest
 ```
+
+`requirements-dev.txt` installs everything plus pytest. GitHub Actions runs the unit tests on Windows and starts the demo image on Linux for every push to `main` or `development` and every pull request.
 
 Unit tests replace pyautogui with a no-op stub (see `tests/conftest.py`), so they never move your mouse. The Office integration test runs only on Windows with `RUN_INTEGRATION=1`.
 
@@ -346,7 +350,7 @@ graph TB
     BRAIN --> AVATAR
 ```
 
-## Idle-Aware Behavior & Background Tasks
+## Idle-Aware Behavior & Scheduled Tasks
 
 The agent respects your activity and won't interrupt your work with foreground browsing or information gathering.
 
@@ -356,16 +360,16 @@ The agent respects your activity and won't interrupt your work with foreground b
    - The agent tracks keyboard + mouse input to determine your activity level
    - Idle threshold: **1 hour of no input** = user is idle
 
-2. **Autonomous Work Scheduling**
-   - When the agent wants to explore or research something (**curiosity goals**):
-     - **If you're active** (< 1 hour idle): work happens in **background threads** — non-blocking
-     - **If you're idle** (≥ 1 hour): work happens in the **foreground** — agent can browse, collect info, etc.
-   - **User instructions** and **scheduled tasks** always execute as directed (background or foreground)
+2. **Autonomous Work**
+   - The agent only starts its own **curiosity goals** after you have been idle for **an hour**. They run in the foreground (browsing, collecting information).
+   - While you are active it only observes and thinks.
 
-3. **Task Management**
-   - Background tasks are tracked and can be monitored via `/status` in text mode
-   - Tasks auto-clean up after completion
-   - On shutdown, all background tasks are cancelled gracefully
+3. **Scheduled goals** ("every day at 9, ...")
+   - They run on a background thread, so you can keep talking to the agent.
+   - Only one goal uses the computer at a time. If you ask for something while a scheduled goal is running, it starts when that goal is done.
+   - Goals that are due together run one after another.
+
+4. **Permission questions** are asked out loud and in the console. Only a yes given *after* the question counts; no answer within a minute means no.
 
 ### Checking agent activity
 
@@ -374,16 +378,4 @@ python text_mode.py
 you> /status
 ```
 
-Output will show:
-- `idle_monitor`: user idle time in seconds, is user idle >= 1 hour
-- `background_tasks`: list of active background curiosity goals being explored
-
-### Background task execution details
-
-When the agent runs a task in background:
-- Goal executes on a separate thread pool
-- Main brain loop stays responsive
-- Skill learning and memory updates still occur
-- You can interact with the agent or give new instructions without blocking
-
-
+This prints the brain state, mood and current goal.

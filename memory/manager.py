@@ -343,6 +343,7 @@ class MemorySystem(MemoryManager):
         return self.pcmdb.consolidate()
 
     def flush(self) -> None:
+        self.vector.flush()
         if self.pcmdb is not None:
             self.pcmdb.flush()
 

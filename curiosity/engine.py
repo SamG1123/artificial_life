@@ -29,7 +29,7 @@ import time
 import random
 from threading import Lock
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 
 from memory.compressed_storage import save_json, load_json, migrate_if_needed
@@ -74,7 +74,7 @@ class CuriosityEngine:
         self._goals_generated = state.get("goals_generated", 0)
         self._goals_pursued = state.get("goals_pursued", 0)
 
-        self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self._groq = make_client()
 
     # ── Main API ─────────────────────────────────────────────────
 
@@ -181,10 +181,7 @@ Rules:
                 max_tokens=500,
                 temperature=0.8,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
         except Exception as e:
             print(f"[Curiosity] Goal generation failed: {e}")
             return None

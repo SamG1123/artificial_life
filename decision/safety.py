@@ -38,7 +38,7 @@ class SafetyVerdict(Enum):
 _DANGEROUS_COMMANDS = [
     r"\brm\s+(-rf?|--recursive)",
     r"\bdel\s+/[sfq]",
-    r"\bformat\b(?!-)",          # format C: (but not Format-List / Format-Table)
+    r"(?<!-)\bformat\b(?!-)",   # format C: (but not Format-List or --format=...)
     r"\bshutdown\b",
     r"\brestart\b",
     r"\breboot\b",
@@ -49,7 +49,7 @@ _DANGEROUS_COMMANDS = [
     r"\bnet\s+(user|stop)\b",
     r"\btakeown\b",
     r"\bicacls\b.*(/grant|/deny)",
-    r"Remove-Item.*-Recurse",
+    r"\b(Remove-Item|ri|rm|rmdir|rd|del|erase)\b.*\s-r(e(c(u(r(se?)?)?)?)?)?\b",
     r"Stop-Service",
     r"Stop-Process",
     r"Restart-Computer",
@@ -62,6 +62,19 @@ _DANGEROUS_HOTKEYS = [
     ({"win", "l"}, "lock computer"),
     ({"ctrl", "shift", "delete"}, "security screen"),
 ]
+
+# Shortcuts that open a place where typed text runs as a command.
+_CONFIRM_HOTKEYS = [
+    ({"win", "r"}, "open the Run dialog"),
+    ({"win", "x"}, "open the power-user menu"),
+    ({"ctrl", "`"}, "open a terminal panel"),
+]
+_KEY_ALIASES = {
+    "windows": "win", "winleft": "win", "winright": "win", "super": "win", "cmd": "win", "command": "win",
+    "control": "ctrl", "ctrlleft": "ctrl", "ctrlright": "ctrl",
+    "altleft": "alt", "altright": "alt", "option": "alt",
+    "shiftleft": "shift", "shiftright": "shift", "del": "delete",
+}
 
 # Auto-allow threshold: after N user confirmations of the same pattern,
 # bypass the confirmation prompt.
@@ -211,15 +224,19 @@ class SafetyValidator:
         if not keys:
             return SafetyVerdict.BLOCK, RiskLevel.SAFE, "Empty hotkey"
 
-        normalised = {k.lower() for k in keys}
+        normalised = {_KEY_ALIASES.get(k.strip().lower(), k.strip().lower())
+                      for key in keys for k in (str(key).split("+") if len(str(key)) > 1 else [str(key)])}
         for combo, description in _DANGEROUS_HOTKEYS:
-            if combo == normalised:
+            if combo <= normalised:
                 self._blocked += 1
                 return (
                     SafetyVerdict.BLOCK,
                     RiskLevel.HIGH,
                     f"Blocked dangerous hotkey: {description}",
                 )
+        for combo, description in _CONFIRM_HOTKEYS:
+            if combo <= normalised:
+                return SafetyVerdict.CONFIRM, RiskLevel.MEDIUM, description
 
         return SafetyVerdict.ALLOW, RiskLevel.LOW, ""
 

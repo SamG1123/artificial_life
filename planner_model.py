@@ -1,14 +1,13 @@
-from groq import Groq
+from llm import make_client, parse_json
 from config import GROQ_FAST_MODEL
-import os
-from dotenv import load_dotenv
 import json
+from dotenv import load_dotenv
 
 load_dotenv()
 
 class Planner:
     def __init__(self):
-        self.client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self.client = make_client()
 
         self.SYSTEM_PROMPT = """
         You are a task planning AI.
@@ -48,7 +47,7 @@ class Planner:
         )
         output = completion.choices[0].message.content
 
-        return json.loads(output)
+        return parse_json(output)
     
     def validate_plan(self, plan: dict):
         valid_actions = {

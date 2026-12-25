@@ -17,14 +17,13 @@ ReasoningEngine can swap them transparently.
 
 from __future__ import annotations
 
-import json
 from config import GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 import os
 import time
 from abc import ABC, abstractmethod
 from typing import Any
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 from local_fallback import LocalFallbackModel
 from action.action_validator import validate_action
@@ -89,7 +88,7 @@ class LLMPolicy(BasePolicy):
     VISION_MODEL = GROQ_VISION_MODEL
 
     def __init__(self, experience_logger=None):
-        self.groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self.groq_client = make_client()
         self.local_fallback = LocalFallbackModel()
         # Optional ExperienceLogger to record policy repair/fallback telemetry
         self.exp_logger = experience_logger
@@ -477,19 +476,10 @@ Allowed actions:
 
     @staticmethod
     def _parse(raw: str) -> dict:
-        raw = raw.strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        raw = raw or ""
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            import re
-            match = re.search(r"\{[^{}]+\}", raw)
-            if match:
-                try:
-                    return json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
+            return parse_json(raw)
+        except ValueError:
             print(f"[LLMPolicy] Failed to parse: {raw[:200]}")
             return {"action": "done"}
 

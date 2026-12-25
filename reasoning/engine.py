@@ -187,7 +187,7 @@ class ReasoningEngine:
 
     def dequeue_due_scheduled_goal(self, now_ts: float | None = None) -> dict | None:
         """Return the next due scheduled goal payload, if any."""
-        due = self.planner.pop_due_scheduled_tasks(now_ts)
+        due = self.planner.pop_due_scheduled_tasks(now_ts, limit=1)
         if not due:
             return None
 
