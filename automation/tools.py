@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Callable
 
+from automation import guards
+from automation.guards import redact
 from decision.safety import SafetyValidator, SafetyVerdict
 from logging_config import get_logger
 
@@ -31,59 +33,6 @@ log = get_logger("tools")
 MAX_RESULT_CHARS = 6000      # default cap on what a tool returns to the model
 HARD_RESULT_CHARS = 20000    # cap even when a tool is asked for more (max_chars)
 SHELL_TIMEOUT = 60
-
-# Shell commands whose first word is in this set only read state, so they run
-# without asking. Anything else needs confirmation; destructive patterns are
-# blocked outright by SafetyValidator.
-_READ_ONLY_COMMANDS = {
-    "dir", "ls", "get-childitem", "gci", "type", "cat", "get-content", "gc",
-    "echo", "write-output", "get-date", "date", "whoami", "hostname",
-    "ipconfig", "get-process", "tasklist", "systeminfo", "where", "where.exe",
-    "get-command", "test-path", "get-item", "get-itemproperty", "select-string",
-    "findstr", "ping", "get-location", "pwd", "resolve-path", "measure-object",
-    "get-ciminstance", "get-wmiobject", "get-service", "get-volume", "get-psdrive",
-    "get-netipaddress", "get-computerinfo", "get-clipboard", "nslookup", "git",
-}
-# Commands that may follow a pipe without changing anything.
-_PIPE_FILTERS = {
-    "select-object", "select", "sort-object", "sort", "where-object", "where", "?",
-    "format-table", "ft", "format-list", "fl", "format-wide", "measure-object", "measure",
-    "out-string", "convertto-json", "convertto-csv", "group-object", "group", "findstr",
-    "select-string",
-}
-# A Verb-Noun cmdlet anywhere in the command must use one of these verbs.
-_READ_ONLY_VERBS = {"get", "select", "sort", "where", "format", "measure", "test", "resolve",
-                    "convertto", "convertfrom", "compare", "group", "find", "search", "show"}
-_READ_ONLY_CMDLETS = {"write-output", "out-string"}
-# git is read-only only for these sub-commands.
-_GIT_READ_ONLY = re.compile(r"^git\s+(status|log|diff|show|branch|remote|rev-parse|ls-files)\b", re.IGNORECASE)
-_FORBIDDEN = re.compile(r"[;&>]|`|::|\.\w+\s*\(")   # chaining, redirects, .NET / method calls
-
-
-def _is_read_only(command: str) -> bool:
-    """True only if every part of a (piped) command just reads state."""
-    cmd = re.sub(r"'[^']*'", "''", command.strip())     # ignore single-quoted literals
-    if not cmd or _FORBIDDEN.search(cmd):
-        return False
-    allowed_heads = _READ_ONLY_COMMANDS | _PIPE_FILTERS
-    for i, segment in enumerate(cmd.split("|")):
-        words = segment.strip().lstrip("(").split()
-        if not words:
-            return False
-        head = words[0].lower()
-        if head not in (_READ_ONLY_COMMANDS if i == 0 else allowed_heads):
-            return False
-        if head == "git" and not (_GIT_READ_ONLY.match(segment.strip()) and
-                                  not re.search(r"\bbranch\s+-[dD]\b", segment)):
-            return False
-    for verb, noun in re.findall(r"(?<![\w$-])([A-Za-z]+)-([A-Za-z]{2,})", cmd):
-        if verb.lower() not in _READ_ONLY_VERBS and f"{verb}-{noun}".lower() not in _READ_ONLY_CMDLETS:
-            return False
-    for word in re.findall(r"\{\s*([A-Za-z][\w.-]*)", cmd):  # first command inside { } blocks
-        if word.lower() not in allowed_heads:
-            return False
-    return True
-
 
 # Models sometimes wrap commands in `powershell -Command "..."`; we already run in PowerShell.
 _PS_WRAPPER = re.compile(r'^\s*(powershell|pwsh)(\.exe)?\s+(-\w+\s+)*-c(ommand)?\s+(?P<q>["\']?)(?P<cmd>.*)(?P=q)\s*$',
@@ -152,12 +101,41 @@ class ToolBox:
         self._browser_elements: list[dict] = []
         self._ocr = None
         self._groq = None
+        self._office = None
+        self._saw_secrets = False    # a secret file was read during this task
         self.tools: dict[str, Tool] = {t.name: t for t in self._build()}
+
+    @property
+    def office(self):
+        if self._office is None:
+            from automation.office_tools import OfficeTools
+            self._office = OfficeTools()
+        return self._office
 
     # ── public API ────────────────────────────────────────────────
 
-    def schemas(self) -> list[dict]:
-        return [t.schema() for t in self.tools.values()]
+    # Tool groups sent to the model only when a task needs them: every tool
+    # definition costs tokens on every step (Groq's free tier allows 8k/min).
+    GROUPS = {
+        "browser": ("browser_open", "browser_search", "browser_read", "browser_click",
+                    "browser_type", "browser_press", "browser_scroll", "browser_back"),
+        "office": ("excel_read", "excel_write", "word_read", "word_write"),
+    }
+    GROUP_HINTS = {
+        "browser": "control a real Chrome browser: log-ins, forms, buttons, JavaScript pages",
+        "office": "read/write Excel cells and Word document text directly",
+    }
+
+    def start_task(self) -> None:
+        """Forget per-task safety state."""
+        self._saw_secrets = False
+
+    def schemas(self, groups: set[str] | None = None) -> list[dict]:
+        """All tools, or the core tools plus the named groups."""
+        if groups is None:
+            return [t.schema() for t in self.tools.values()]
+        hidden = {n for g, names in self.GROUPS.items() if g not in groups for n in names}
+        return [t.schema() for name, t in self.tools.items() if name not in hidden]
 
     def check(self, name: str, args: dict) -> tuple[SafetyVerdict, str]:
         tool = self.tools.get(name)
@@ -165,7 +143,10 @@ class ToolBox:
             return SafetyVerdict.BLOCK, f"unknown tool '{name}'"
         if tool.check is None:
             return SafetyVerdict.ALLOW, ""
-        return tool.check(**args)
+        try:
+            return tool.check(**args)
+        except Exception as e:      # never run something that could not be checked
+            return SafetyVerdict.BLOCK, f"could not check this call: {type(e).__name__}: {e}"
 
     def run(self, name: str, args: dict) -> str:
         tool = self.tools[name]
@@ -173,7 +154,7 @@ class ToolBox:
             limit = MAX_RESULT_CHARS
             if isinstance(args.get("max_chars"), int):
                 limit = max(MAX_RESULT_CHARS, min(args["max_chars"], HARD_RESULT_CHARS))
-            return _truncate(tool.run(**args), limit)
+            return _truncate(redact(tool.run(**args)), limit)
         except TypeError as e:
             return f"ERROR: bad arguments for {name}: {e}"
         except Exception as e:  # tools must never crash the agent loop
@@ -193,11 +174,13 @@ class ToolBox:
     def _check_shell(self, command: str = "", **_) -> tuple[SafetyVerdict, str]:
         command = _unwrap_shell(command)
         verdict, _risk, reason = self.safety.validate(
-            {"action": "run_command", "command": command.replace(";", " ").replace("|", " ")}
+            {"action": "run_command", "command": re.sub(r"[;|\r\n`]+", " ", command)}
         )
         if verdict == SafetyVerdict.BLOCK:
             return verdict, reason
-        if _is_read_only(command):
+        if guards.is_read_only(command):
+            if guards.reads_secrets(command):
+                return SafetyVerdict.CONFIRM, f"read something that may contain secrets: {command}"
             return SafetyVerdict.ALLOW, ""
         return SafetyVerdict.CONFIRM, f"run shell command: {command}"
 
@@ -206,11 +189,97 @@ class ToolBox:
         if os.path.exists(full):
             verb = "append to" if mode == "append" else "overwrite"
             return SafetyVerdict.CONFIRM, f"{verb} existing file {full}"
+        if guards.autorun_path(full):
+            return SafetyVerdict.CONFIRM, f"create {full}, which can run by itself later"
         return SafetyVerdict.ALLOW, ""
 
-    def _check_keys(self, keys: list | str = "", **_) -> tuple[SafetyVerdict, str]:
-        keys = [keys] if isinstance(keys, str) else list(keys)
+    def _check_read(self, path: str = "", **_) -> tuple[SafetyVerdict, str]:
+        if guards.sensitive_path(path):
+            return SafetyVerdict.CONFIRM, f"read {path}, which may contain passwords or keys"
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_open_app(self, name: str = "", **_) -> tuple[SafetyVerdict, str]:
+        risk = guards.launch_risk(name)
+        return (SafetyVerdict.CONFIRM, risk) if risk else (SafetyVerdict.ALLOW, "")
+
+    def _check_outgoing(self, text: str, what: str) -> tuple[SafetyVerdict, str]:
+        """Text that leaves this computer (an address, a search, a web form)."""
+        if guards.carries_secret(text):
+            return SafetyVerdict.BLOCK, f"{what} contains a password or key"
+        if self._saw_secrets:
+            return SafetyVerdict.CONFIRM, (f"send data to the web after reading a file with secrets "
+                                           f"({what}: {text[:150]})")
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_open_url(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        # Same rule as open_url: without a scheme, only an existing file is opened as a file.
+        is_file = os.path.exists(os.path.expanduser(url)) or guards._scheme(url) or re.match(r"^[A-Za-z]:", url)
+        risk = guards.launch_risk(url) if is_file else ""
+        if risk:
+            return SafetyVerdict.CONFIRM, risk
+        return self._check_outgoing(url, "the address")
+
+    def _check_fetch(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        verdict, reason = self._check_outgoing(url, "the address")
+        if verdict != SafetyVerdict.ALLOW:
+            return verdict, reason
+        if guards.is_private_host(url):
+            return SafetyVerdict.CONFIRM, f"open an address on this computer or local network: {url[:150]}"
+        if guards.long_url(url):
+            return SafetyVerdict.CONFIRM, f"open an unusually long address: {url[:200]}..."
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_browser_open(self, url: str = "", **_) -> tuple[SafetyVerdict, str]:
+        if url.strip().lower().startswith(("file:", "view-source:")):
+            return SafetyVerdict.CONFIRM, f"open a local file in the browser: {url[:150]}"
+        verdict, reason = self._check_outgoing(url, "the address")
+        if verdict == SafetyVerdict.ALLOW and guards.long_url(url):
+            return SafetyVerdict.CONFIRM, f"open an unusually long address: {url[:200]}..."
+        return verdict, reason
+
+    def _check_search(self, query: str = "", **_) -> tuple[SafetyVerdict, str]:
+        return self._check_outgoing(query, "the search")
+
+    def _check_browser_type(self, text: str = "", **_) -> tuple[SafetyVerdict, str]:
+        return self._check_outgoing(text, "the text")
+
+    def _is_terminal(self, window: str) -> bool:
+        """Is this window (or the front one, for 'any') a console or the Run dialog?"""
+        title, cls = window or "", ""
+        if title.lower() in ("", "any"):
+            title = self._active_window()
+        try:
+            win = self._find_window(title)
+            if win is not None:
+                title = win.window_text()
+                cls = win.class_name()
+        except Exception as e:
+            log.debug("window lookup for the safety check failed: %s", e)
+        return guards.is_terminal(window, cls) or guards.is_terminal(title, cls)
+
+    def _check_type(self, text: str = "", window: str = "", **_) -> tuple[SafetyVerdict, str]:
+        # Text typed into a terminal is a command, so it can't skip the shell checks.
+        if self._is_terminal(window):
+            verdict, reason = self._check_shell(command=text)
+            if verdict == SafetyVerdict.BLOCK and text.strip():
+                return verdict, reason
+            return SafetyVerdict.CONFIRM, f"type into the terminal '{window}': {text}"
+        return SafetyVerdict.ALLOW, ""
+
+    @staticmethod
+    def _split_keys(keys: list | str) -> list[str]:
+        """['ctrl+s'], 'ctrl+s' and ['Ctrl', 'S'] all mean ['ctrl', 's']."""
+        out: list[str] = []
+        for key in ([keys] if isinstance(keys, str) else list(keys)):
+            key = str(key).lower()
+            out += [key] if len(key) <= 1 else [p.strip() for p in key.split("+") if p.strip()]
+        return out
+
+    def _check_keys(self, keys: list | str = "", window: str = "", **_) -> tuple[SafetyVerdict, str]:
+        keys = self._split_keys(keys)
         verdict, _risk, reason = self.safety.validate({"action": "hotkey", "keys": keys})
+        if verdict == SafetyVerdict.ALLOW and self._is_terminal(window):
+            return SafetyVerdict.CONFIRM, f"press {'+'.join(keys)} in the terminal '{window}'"
         return verdict, reason
 
     # ── tool definitions ──────────────────────────────────────────
@@ -228,9 +297,9 @@ class ToolBox:
                  _params({"command": s, "timeout_seconds": i}, ["command"]),
                  self.run_shell, self._check_shell),
             Tool("open_app", "Open a desktop application by name, e.g. 'notepad', 'calculator', 'spotify'.",
-                 _params({"name": s}, ["name"]), self.open_app),
+                 _params({"name": s}, ["name"]), self.open_app, self._check_open_app),
             Tool("open_url", "Open a URL or file in the user's default browser/app (not controllable afterwards).",
-                 _params({"url": s}, ["url"]), self.open_url),
+                 _params({"url": s}, ["url"]), self.open_url, self._check_open_url),
             Tool("get_clipboard", "Read the clipboard text.", _params({}), self.get_clipboard),
             Tool("set_clipboard", "Put text on the clipboard.", _params({"text": s}, ["text"]), self.set_clipboard),
             Tool("wait", "Pause for a few seconds (max 15), e.g. while an app loads.",
@@ -238,7 +307,7 @@ class ToolBox:
             # Files
             Tool("list_dir", "List files in a folder. Supports glob patterns like '*.pdf'.",
                  _params({"path": s, "pattern": s}), self.list_dir),
-            Tool("read_file", "Read a text file.", _params({"path": s, "max_chars": i}, ["path"]), self.read_file),
+            Tool("read_file", "Read a text file.", _params({"path": s, "max_chars": i}, ["path"]), self.read_file, self._check_read),
             Tool("write_file",
                  "Write text to a file. mode is 'overwrite' (default) or 'append'. Creates folders as needed.",
                  _params({"path": s, "content": s, "mode": {"type": "string", "enum": ["overwrite", "append"]}},
@@ -246,21 +315,22 @@ class ToolBox:
                  self.write_file, self._check_write),
             # Web (no browser)
             Tool("web_search", "Search the web. Returns titles, URLs and snippets.",
-                 _params({"query": s, "num_results": i}, ["query"]), self.web_search),
+                 _params({"query": s, "num_results": i}, ["query"]), self.web_search, self._check_search),
             Tool("fetch_url", "Download a web page and return its readable text.",
-                 _params({"url": s, "max_chars": i}, ["url"]), self.fetch_url),
+                 _params({"url": s, "max_chars": i}, ["url"]), self.fetch_url, self._check_fetch),
             # Browser (Selenium-controlled Chrome)
             Tool("browser_open", "Open a URL in the controlled Chrome browser and return the page's elements.",
-                 _params({"url": s}, ["url"]), self.browser_open),
+                 _params({"url": s}, ["url"]), self.browser_open, self._check_browser_open),
             Tool("browser_search", "Google-search in the controlled browser and return the results page.",
-                 _params({"query": s}, ["query"]), self.browser_search),
+                 _params({"query": s}, ["query"]), self.browser_search, self._check_search),
             Tool("browser_read", "Return the current browser page: URL, title, numbered elements and text.",
                  _params({}), self.browser_read),
             Tool("browser_click", "Click an element by its number from the last browser_read/browser_open.",
                  _params({"element_id": i}, ["element_id"]), self.browser_click),
             Tool("browser_type",
                  "Type into the browser. Give element_id to click an input first; submit=true presses Enter.",
-                 _params({"text": s, "element_id": i, "submit": b}, ["text"]), self.browser_type),
+                 _params({"text": s, "element_id": i, "submit": b}, ["text"]), self.browser_type,
+                 self._check_browser_type),
             Tool("browser_press", "Press a key in the browser (Enter, Tab, Escape, ArrowDown...).",
                  _params({"key": s}, ["key"]), self.browser_press),
             Tool("browser_scroll", "Scroll the browser page 'up' or 'down'.",
@@ -283,10 +353,10 @@ class ToolBox:
             Tool("type_text",
                  "Type text with the keyboard. `window` (part of a window title from list_windows) is "
                  "focused first; typing is refused if that window can't be brought to the front.",
-                 _params({"text": s, "window": s}, ["text", "window"]), self.type_text),
+                 _params({"text": s, "window": s}, ["text", "window"]), self.type_text, self._check_type),
             Tool("press_keys",
                  "Press a key or combination, e.g. ['enter'], ['ctrl','s']. `window` is focused first. "
-                 "Use window='any' only for system-wide shortcuts such as ['win','r'].",
+                 "Use window='any' only for system-wide shortcuts such as ['win','d'].",
                  _params({"keys": {"type": "array", "items": s}, "window": s}, ["keys", "window"]),
                  self.press_keys, self._check_keys),
             Tool("list_windows", "List open windows (titles). Use instead of alt-tab.",
@@ -295,17 +365,89 @@ class ToolBox:
                  _params({"window": s}, ["window"]), self.focus_window),
             Tool("window_controls",
                  "List a window's buttons, menus, text fields and their text via Windows UI Automation "
-                 "(fast and exact). Returns numbered controls for click_control.",
+                 "(fast and exact). Returns numbered controls for click_control. `filter` matches a "
+                 "control's text or its type (e.g. 'ListItem', 'Button', 'Edit').",
                  _params({"window": s, "filter": s}, ["window"]), self.window_controls),
             Tool("click_control",
-                 "Click/press a control in a window, by number from window_controls or by its name.",
-                 _params({"window": s, "control_id": i, "name": s}, ["window"]), self.click_control),
+                 "Click/press a control in a window, by number from window_controls or by its name. "
+                 "To press several in a row (a keypad, a menu path), pass `sequence`: a list of "
+                 "control names, e.g. ['One','Two','Multiply by','Five','Equals'].",
+                 _params({"window": s, "control_id": i, "name": s,
+                          "sequence": {"type": "array", "items": s}}, ["window"]),
+                 self.click_control, self._check_click),
+            Tool("set_text",
+                 "Put text into ONE specific text field of a window (by number from window_controls, or "
+                 "by its name/label), replacing what it holds, and verify it. Use this for forms and "
+                 "fields; use type_text only for free typing where the cursor already is. "
+                 "submit=true presses Enter afterwards.",
+                 _params({"window": s, "text": s, "control_id": i, "name": s, "submit": b},
+                         ["window", "text"]), self.set_text, self._check_type),
+            Tool("scroll",
+                 "Scroll a desktop window (or one of its controls, by number from window_controls) "
+                 "with the mouse wheel. amount = notches (default 5).",
+                 _params({"window": s, "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                          "amount": i, "control_id": i}, ["window", "direction"]), self.scroll),
+            Tool("window_action",
+                 "Close, minimize, maximize or restore a window. Closing asks the user first; if the app "
+                 "then asks to save, handle that dialog with window_controls.",
+                 _params({"window": s, "action": {"type": "string",
+                                                  "enum": ["close", "minimize", "maximize", "restore"]}},
+                         ["window", "action"]), self.window_action, self._check_window_action),
+            Tool("wait_for",
+                 "Wait until a window appears (optionally containing a control whose text includes "
+                 "`text`), or with gone=true until it disappears. Use after actions that open dialogs "
+                 "or load slowly, instead of fixed waits. timeout in seconds (max 60).",
+                 _params({"window": s, "text": s, "timeout": {"type": "number"}, "gone": b}, ["window"]),
+                 self.wait_for),
+            Tool("drag",
+                 "Drag with the mouse from one screen point to another (drag-and-drop, selecting, "
+                 "sliders). Get coordinates from window_controls or screen_read.",
+                 _params({"from_x": i, "from_y": i, "to_x": i, "to_y": i, "window": s,
+                          "button": {"type": "string", "enum": ["left", "right"]}},
+                         ["from_x", "from_y", "to_x", "to_y"]), self.drag),
+            # Microsoft Office (COM: direct and exact, no clicking)
+            Tool("excel_read",
+                 "Read cells from Excel: a range like 'A1:D20' (default: the used range) of a sheet "
+                 "(default: active) in the workbook at `path` (default: the active workbook). "
+                 "Prefer this over clicking in Excel.",
+                 _params({"range": s, "sheet": s, "path": s, "max_rows": i}),
+                 lambda **kw: self.office.excel_read(**kw)),
+            Tool("excel_write",
+                 "Write values to Excel starting at `cell` (e.g. 'B2'). `values` is a list of rows, e.g. "
+                 "[['Name','Total'],['Ann','=SUM(C2:C9)']]; strings starting with '=' are formulas. "
+                 "Opens/creates the workbook at `path` (default: active, or a new one). save=true saves.",
+                 _params({"cell": s, "values": {"type": "array", "items": {"type": "array", "items": {}}},
+                          "sheet": s, "path": s, "save": b}, ["cell", "values"]),
+                 lambda **kw: self.office.excel_write(**kw), self._check_office_save),
+            Tool("word_read",
+                 "Read the text of a Word document at `path` (default: the active document).",
+                 _params({"path": s, "max_chars": i}), lambda **kw: self.office.word_read(**kw)),
+            Tool("word_write",
+                 "Write text into Word: mode 'append' (default) adds to the end, 'replace' replaces "
+                 "everything. Opens/creates the document at `path` (default: active, or a new one). "
+                 "save=true saves.",
+                 _params({"text": s, "mode": {"type": "string", "enum": ["append", "replace"]},
+                          "path": s, "save": b}, ["text"]),
+                 lambda **kw: self.office.word_write(**kw), self._check_word_write),
         ]
+
+    def _check_office_save(self, **kw) -> tuple[SafetyVerdict, str]:
+        from automation.office_tools import OfficeTools
+        return OfficeTools.check_save(**kw)
+
+    def _check_word_write(self, mode: str = "append", path: str = "", save: bool = False,
+                          **_) -> tuple[SafetyVerdict, str]:
+        from automation.office_tools import OfficeTools
+        if mode == "replace" and path and not os.path.exists(os.path.abspath(os.path.expanduser(path))):
+            return OfficeTools.check_save(path=path, save=save)    # a new file: nothing to lose
+        return OfficeTools.check_word_write(mode=mode, path=path, save=save)
 
     # ── system ────────────────────────────────────────────────────
 
     def run_shell(self, command: str, timeout_seconds: int = SHELL_TIMEOUT) -> str:
         command = _unwrap_shell(command)
+        if guards.reads_secrets(command):
+            self._saw_secrets = True
         timeout = max(1, min(int(timeout_seconds or SHELL_TIMEOUT), 300))
         if os.name == "nt":
             argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -325,6 +467,42 @@ class ToolBox:
             parts.append(f"stderr:\n{err}")
         return "\n".join(parts)
 
+    # Common names that don't match an installed .exe or shortcut.
+    _APP_ALIASES = {
+        "calculator": "calc.exe", "calc": "calc.exe",
+        "settings": "ms-settings:", "windows settings": "ms-settings:",
+        "paint": "mspaint.exe", "file explorer": "explorer.exe", "explorer": "explorer.exe",
+        "task manager": "taskmgr.exe", "command prompt": "cmd.exe", "cmd": "cmd.exe",
+        "microsoft store": "ms-windows-store:", "store": "ms-windows-store:",
+        "clock": "ms-clock:", "alarms": "ms-clock:", "camera": "microsoft.windows.camera:",
+    }
+
+    def _start_apps(self) -> list[tuple[str, str]]:
+        """(name, AppID) of every app in the Start menu, Store apps included. Cached."""
+        if getattr(self, "_start_apps_cache", None) is None:
+            self._start_apps_cache = []
+            try:
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "Get-StartApps | ForEach-Object { $_.Name + [char]9 + $_.AppID }"],
+                    capture_output=True, text=True, timeout=20)
+                for line in res.stdout.splitlines():
+                    if "\t" in line:
+                        app_name, app_id = line.split("\t", 1)
+                        self._start_apps_cache.append((app_name.strip(), app_id.strip()))
+            except Exception as e:
+                log.debug("Get-StartApps failed: %s", e)
+        return self._start_apps_cache
+
+    def _find_start_app(self, name: str) -> str | None:
+        want = name.lower().removesuffix(".exe").strip()
+        apps = self._start_apps()
+        for test in (lambda n: n == want, lambda n: n.startswith(want), lambda n: want in n):
+            hits = [app_id for app_name, app_id in apps if test(app_name.lower())]
+            if hits:
+                return hits[0]
+        return None
+
     def open_app(self, name: str) -> str:
         """Launch an app directly, then wait for its window and focus it."""
         name = (name or "").strip()
@@ -335,12 +513,20 @@ class ToolBox:
         launched = False
         if os.name == "nt":
             from action.app_control import AppController
-            target = AppController()._resolve_windows_app(name)
+            target = self._APP_ALIASES.get(name.lower())
+            if target is None:
+                target = AppController()._resolve_windows_app(name)
+                if target == name and not os.path.exists(name):
+                    # Nothing on disk by that name: Store apps live in shell:AppsFolder.
+                    app_id = self._find_start_app(name)
+                    if app_id:
+                        target = f"shell:AppsFolder\\{app_id}"
             try:
                 os.startfile(target)          # shortcut, .exe path, URI or registered alias
                 launched = True
             except OSError:
-                res = subprocess.run(["powershell", "-NoProfile", "-Command", "Start-Process", name],
+                quoted = "'" + re.sub("(['\u2018-\u201b])", r"\1\1", name) + "'"    # one literal, not code
+                res = subprocess.run(["powershell", "-NoProfile", "-Command", f"Start-Process -FilePath {quoted}"],
                                      capture_output=True, text=True, timeout=20)
                 launched = res.returncode == 0
             if not launched:                  # last resort: Start-menu search (slow)
@@ -420,6 +606,8 @@ class ToolBox:
 
     def read_file(self, path: str, max_chars: int = 8000) -> str:
         full = os.path.abspath(os.path.expanduser(path))
+        if guards.sensitive_path(path):
+            self._saw_secrets = True
         with open(full, "r", encoding="utf-8", errors="replace") as f:
             text = f.read()
         return _truncate(text, max(100, min(int(max_chars or 8000), 20000)))
@@ -634,7 +822,7 @@ class ToolBox:
         want = (title or "").lower().strip()
         if not want:
             return None
-        wins = [w for w in self._desktop().windows() if w.window_text().strip()]  # front-to-back order
+        wins = self._all_windows()
         exact = [w for w in wins if w.window_text().lower() == want]
         part = [w for w in wins if want in w.window_text().lower()]
         if not exact:
@@ -642,7 +830,40 @@ class ToolBox:
             front = self._foreground_handle()
             last = getattr(self, "_last_opened_title", "")
             part.sort(key=lambda w: (w.handle != front, w.window_text() != last))
-        return (exact or part or [None])[0]
+        found = (exact or part or [None])[0]
+        seen = self.__dict__.setdefault("_title_handles", {})
+        if found is not None:
+            seen[want] = found.handle
+            return found
+        # Apps rename their windows ("Untitled - Notepad" becomes "eggs - Notepad"
+        # after typing): keep following the window this name referred to before.
+        handle = seen.get(want)
+        return next((w for w in wins if w.handle == handle), None) if handle else None
+
+    def _all_windows(self) -> list:
+        """Titled windows, front to back, including dialogs.
+
+        UI Automation lists a dialog such as 'Save as' as a child of the window
+        that owns it, not as a top-level window, so dialogs are added through
+        their Win32 handles (the same windows list_windows shows).
+        """
+        desktop = self._desktop()
+        wins = [w for w in desktop.windows() if w.window_text().strip()]
+        seen = {w.handle for w in wins}
+        try:
+            import pygetwindow as gw
+            handles = [w._hWnd for w in gw.getAllWindows() if w.title.strip()]
+        except Exception:
+            handles = []
+        for h in handles:
+            if h in seen:
+                continue
+            try:
+                wins.insert(0, desktop.window(handle=h).wrapper_object())   # dialogs sit in front
+                seen.add(h)
+            except Exception:
+                continue
+        return wins
 
     def _focus(self, title: str) -> tuple[bool, str]:
         """Focus a window and verify it is really in front. Returns (ok, message)."""
@@ -688,14 +909,25 @@ class ToolBox:
         if win is None:
             return f"ERROR: no window matching '{window}'"
         want = (filter or "").lower()
+        # Numbers stay the same with or without a filter: every readable control
+        # is numbered, and the filter only decides which ones are printed.
         self._controls = []
         self._controls_window = win.window_text()
         lines = [f"Window: {win.window_text()}"]
+        shown = 0
         for c in win.descendants():
             try:
                 ctype = c.element_info.control_type
                 if ctype not in self._INTERESTING or not c.is_visible():
                     continue
+                if ctype == "Edit":
+                    # Cells of a file list/table (name, date, type of every row) are
+                    # noise; the row itself is listed as a ListItem/DataItem.
+                    try:
+                        if c.parent().element_info.control_type in ("ListItem", "DataItem"):
+                            continue
+                    except Exception:
+                        pass
                 name = c.window_text().strip()
                 value = ""
                 if ctype in ("Edit", "Document", "ComboBox"):
@@ -707,46 +939,237 @@ class ToolBox:
                         value = name
                 if not name and not value:
                     continue
-                if want and want not in name.lower() and want not in value.lower():
-                    continue
-                r = c.rectangle()
                 idx = len(self._controls)
                 self._controls.append(c)
+                if len(self._controls) >= 800:
+                    break
+                if want and want not in name.lower() and want not in value.lower() \
+                        and want != ctype.lower():
+                    continue
+                if shown >= 150:
+                    continue
+                shown += 1
+                r = c.rectangle()
                 val = f" = {value[:300]!r}" if value and value != name else ""
                 lines.append(f"  [{idx}] {ctype}: {name[:80]!r}{val} @({r.mid_point().x}, {r.mid_point().y})")
-                if idx >= 150:
-                    lines.append("  ... (more; use filter)")
-                    break
             except Exception:
                 continue
+        if shown >= 150:
+            lines.append("  ... (more controls; pass a filter to see them)")
         if len(lines) == 1:
-            lines.append("  (no readable controls; try screen_read for OCR)")
+            lines.append("  (no matching controls)" if want and self._controls
+                         else "  (no readable controls; try screen_read for OCR)")
         return "\n".join(lines)
 
-    def click_control(self, window: str, control_id: int | None = None, name: str = "") -> str:
+    def _resolve_control(self, window: str, control_id: int | None = None, name: str = "",
+                         types: set[str] | None = None):
+        """A control by number from the last window_controls, or by (part of) its name."""
+        types = types or self._INTERESTING
+        if control_id is not None and getattr(self, "_controls", None) \
+                and window.lower() in self._controls_window.lower() and 0 <= int(control_id) < len(self._controls):
+            return self._controls[int(control_id)]
+        if name:
+            win = self._find_window(window)
+            if win is None:
+                return None
+            want = name.lower()
+            cands = [c for c in win.descendants()
+                     if c.element_info.control_type in types and want in c.window_text().lower()]
+            cands.sort(key=lambda c: (c.window_text().lower() != want, len(c.window_text())))
+            return cands[0] if cands else None
+        return None
+
+    def click_control(self, window: str, control_id: int | None = None, name: str = "",
+                      sequence: list | None = None) -> str:
+        if sequence:
+            return self._click_sequence(window, sequence)
         ok, msg = self._focus(window)
         if not ok:
             return f"ERROR: {msg}"
-        ctrl = None
-        if control_id is not None and getattr(self, "_controls", None) \
-                and window.lower() in self._controls_window.lower() and 0 <= int(control_id) < len(self._controls):
-            ctrl = self._controls[int(control_id)]
-        elif name:
-            win = self._find_window(window)
-            want = name.lower()
-            cands = [c for c in win.descendants()
-                     if c.element_info.control_type in self._INTERESTING and want in c.window_text().lower()]
-            cands.sort(key=lambda c: (c.window_text().lower() != want, len(c.window_text())))
-            ctrl = cands[0] if cands else None
+        ctrl = self._resolve_control(window, control_id, name)
         if ctrl is None:
             return "ERROR: control not found; call window_controls first"
         label = ctrl.window_text()[:60]
+        ctype = ctrl.element_info.control_type        # read before the click may close it
         try:
             ctrl.invoke()
         except Exception:
             ctrl.click_input()
         time.sleep(0.5)
-        return f"Clicked {ctrl.element_info.control_type} '{label}'. Active window: {self._active_window()}"
+        return f"Clicked {ctype} '{label}'. Active window: {self._active_window()}"
+
+    def _click_sequence(self, window: str, sequence: list) -> str:
+        """Click several controls in order (keypads, menu paths); stop at the first miss."""
+        done = []
+        for item in sequence[:40]:
+            if isinstance(item, int):
+                result = self.click_control(window, control_id=item)
+            else:
+                result = self.click_control(window, name=str(item))
+            if result.startswith("ERROR"):
+                return (f"ERROR: clicked {len(done)} of {len(sequence)} ({', '.join(done) or 'none'}), "
+                        f"then {item!r} failed: {result}")
+            done.append(str(item))
+        return f"Clicked in order: {', '.join(done)}. Active window: {self._active_window()}"
+
+    _TEXT_TYPES = {"Edit", "Document", "ComboBox"}
+
+    @staticmethod
+    def _control_value(ctrl) -> str | None:
+        try:
+            return ctrl.iface_value.CurrentValue or ""
+        except Exception:
+            return None
+
+    def set_text(self, window: str, text: str, control_id: int | None = None, name: str = "",
+                 submit: bool = False) -> str:
+        """Put text into one specific field, replacing what it holds, and check it took."""
+        import pyautogui as pag
+        ok, msg = self._focus(window)
+        if not ok:
+            return f"ERROR: nothing typed: {msg}"
+        ctrl = self._resolve_control(window, control_id, name, self._TEXT_TYPES)
+        if ctrl is None:
+            return "ERROR: text field not found; call window_controls and pass its number as control_id"
+        label = ctrl.window_text()[:60] or ctrl.element_info.control_type
+        method = "value"
+        try:
+            ctrl.set_edit_text(text)              # UI Automation ValuePattern: exact, no keystrokes
+        except Exception:
+            method = "keyboard"
+            try:
+                ctrl.set_focus()
+            except Exception:
+                ctrl.click_input()
+            pag.hotkey("ctrl", "a")
+            self._type(text)
+        if submit:
+            pag.press("enter")
+        time.sleep(0.3)
+        value = self._control_value(ctrl)
+        if value is None:
+            check = "(could not read the field back to check)"
+        elif value.strip() == text.strip() or submit:
+            check = "verified"
+        else:
+            check = f"WARNING: the field now holds {value[:200]!r}"
+        return f"Set '{label}' via {method}{' and pressed Enter' if submit else ''}: {check}"
+
+    def scroll(self, window: str, direction: str = "down", amount: int = 5,
+               control_id: int | None = None) -> str:
+        """Scroll a window (or one control in it) with the mouse wheel."""
+        from pywinauto import mouse
+        ok, msg = self._focus(window)
+        if not ok:
+            return f"ERROR: {msg}"
+        target = self._resolve_control(window, control_id) if control_id is not None else None
+        target = target or self._find_window(window)
+        mid = target.rectangle().mid_point()
+        notches = max(1, min(int(amount or 5), 30))
+        direction = (direction or "down").lower()
+        if direction in ("up", "down"):
+            mouse.scroll(coords=(mid.x, mid.y), wheel_dist=notches if direction == "up" else -notches)
+        elif direction in ("left", "right"):
+            import pyautogui as pag
+            pag.moveTo(mid.x, mid.y)
+            with pag.hold("shift"):                # shift+wheel scrolls sideways in most apps
+                mouse.scroll(coords=(mid.x, mid.y), wheel_dist=notches if direction == "left" else -notches)
+        else:
+            return "ERROR: direction must be up, down, left or right"
+        time.sleep(0.3)
+        return (f"Scrolled {direction} {notches} notches in '{self._active_window()}'. "
+                "Call window_controls or screen_read to see what is visible now.")
+
+    _QUIT_WORDS = ("exit", "quit", "close all", "close window", "exit all")
+
+    def _check_click(self, window: str = "", control_id: int | None = None, name: str = "",
+                     sequence: list | None = None, **_) -> tuple[SafetyVerdict, str]:
+        """Menu items like File > Exit can quit every window of an app (Windows 11
+        Notepad closes all its windows, unsaved ones included), so they ask first."""
+        labels = [str(x) for x in (sequence or [])] + ([name] if name else [])
+        if control_id is not None and getattr(self, "_controls", None):
+            try:
+                labels.append(self._controls[int(control_id)].window_text())
+            except Exception:
+                pass
+        for label in labels:
+            if label.strip().lower().replace("&", "") in self._QUIT_WORDS:
+                return SafetyVerdict.CONFIRM, (f"click '{label}' in '{window}': this can quit the whole app "
+                                               "and close the user's other windows; window_action close "
+                                               "closes just one window")
+        return SafetyVerdict.ALLOW, ""
+
+    def _check_window_action(self, window: str = "", action: str = "", **_) -> tuple[SafetyVerdict, str]:
+        if (action or "").lower() == "close":
+            return SafetyVerdict.CONFIRM, f"close the window '{window}' (unsaved work may be lost)"
+        return SafetyVerdict.ALLOW, ""
+
+    def window_action(self, window: str, action: str) -> str:
+        """close / minimize / maximize / restore a window (no hotkeys needed)."""
+        win = self._find_window(window)
+        if win is None:
+            return f"ERROR: no window matching '{window}'"
+        title = win.window_text()
+        action = (action or "").lower()
+        before = set(self._window_titles())
+        if action == "close":
+            win.close()
+        elif action == "minimize":
+            win.minimize()
+        elif action == "maximize":
+            win.maximize()
+        elif action == "restore":
+            win.restore()
+        else:
+            return "ERROR: action must be close, minimize, maximize or restore"
+        time.sleep(0.8)
+        result = f"{action.capitalize()}d '{title}'. Active window: {self._active_window()}"
+        if action == "close":
+            new = [t for t in self._window_titles() if t not in before]
+            if title in self._window_titles():
+                result += (". The window is still open; it may be asking to save "
+                           "(call window_controls on it)")
+            elif new:
+                result += f". New window appeared: {new[0]!r}"
+        return result
+
+    def wait_for(self, window: str, text: str = "", timeout: float = 10, gone: bool = False) -> str:
+        """Wait until a window (optionally containing a control with `text`) appears or goes away."""
+        timeout = max(0.5, min(float(timeout or 10), 60))
+        want = (text or "").lower()
+        deadline = time.time() + timeout
+        while True:
+            win = self._find_window(window)
+            present = win is not None
+            if present and want:
+                try:
+                    present = any(want in c.window_text().lower() for c in win.descendants())
+                except Exception:
+                    present = False
+            if present != bool(gone):
+                what = f"'{text}' in '{window}'" if want else f"window '{window}'"
+                state = "is gone" if gone else f"appeared ({win.window_text()!r})"
+                return f"{what} {state}"
+            if time.time() >= deadline:
+                break
+            time.sleep(0.5)
+        what = f"'{text}' in '{window}'" if want else f"window '{window}'"
+        return (f"ERROR: timed out after {timeout:.0f}s: {what} "
+                f"{'is still there' if gone else 'did not appear'}. Open windows: "
+                + ", ".join(f"'{t}'" for t in self._window_titles()[:12]))
+
+    def drag(self, from_x: int, from_y: int, to_x: int, to_y: int, window: str = "",
+             button: str = "left") -> str:
+        """Press at one point, move to another and release (drag-and-drop, selections, sliders)."""
+        import pyautogui as pag
+        if window:
+            ok, msg = self._focus(window)
+            if not ok:
+                return f"ERROR: {msg}"
+        pag.moveTo(int(from_x), int(from_y))
+        pag.dragTo(int(to_x), int(to_y), duration=0.6, button=button or "left")
+        time.sleep(0.4)
+        return f"Dragged ({from_x}, {from_y}) -> ({to_x}, {to_y}). Active window: {self._active_window()}"
 
     def _warm_ocr(self) -> None:
         """Start loading EasyOCR in the background (takes ~10s the first time)."""
@@ -844,18 +1267,32 @@ class ToolBox:
         time.sleep(0.4)
         return f"Clicked ({x}, {y}). Active window: {self._active_window()}"
 
-    def type_text(self, text: str, window: str = "") -> str:
+    @staticmethod
+    def _type(text: str) -> str:
+        """Enter text at the cursor. Pasting is used because fast keystrokes get
+        dropped by some apps (Windows 11 Notepad typed 'milk' as 'mlk'); the
+        user's clipboard is put back afterwards. Falls back to slow typing."""
         import pyautogui as pag
+        try:
+            import pyperclip
+            saved = pyperclip.paste()
+            pyperclip.copy(text)
+            pag.hotkey("ctrl", "v")
+            time.sleep(0.3)                   # let the app read the clipboard first
+            pyperclip.copy(saved)
+            return "pasted"
+        except Exception:
+            if not text.isascii():
+                raise
+            pag.write(text, interval=0.04)
+            return "typed"
+
+    def type_text(self, text: str, window: str = "") -> str:
         ok, msg = self._focus(window)
         if not ok:
             return f"ERROR: nothing typed: {msg}"
-        if text.isascii():
-            pag.write(text, interval=0.01)
-        else:  # pyautogui can't type non-ASCII: paste it instead
-            import pyperclip
-            pyperclip.copy(text)
-            pag.hotkey("ctrl", "v")
-        return f"Typed {len(text)} characters into '{self._active_window()}'"
+        how = self._type(text)
+        return f"Entered {len(text)} characters ({how}) into '{self._active_window()}'"
 
     def press_keys(self, keys: list | str, window: str = "") -> str:
         import pyautogui as pag
@@ -863,7 +1300,7 @@ class ToolBox:
             ok, msg = self._focus(window)
             if not ok:
                 return f"ERROR: keys not pressed: {msg}"
-        keys = [keys] if isinstance(keys, str) else [str(k).lower() for k in keys]
+        keys = self._split_keys(keys)
         if len(keys) == 1:
             pag.press(keys[0])
         else:
@@ -873,10 +1310,10 @@ class ToolBox:
 
     def look_at_screen(self, question: str) -> str:
         import pyautogui as pag
-        from groq import Groq
+        from llm import make_client
         from config import GROQ_VISION_MODEL
         if self._groq is None:
-            self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+            self._groq = make_client()
         img = pag.screenshot()
         w, h = img.size
         img.thumbnail((1280, 1280))

@@ -1,3 +1,4 @@
+from collections import deque
 from io import BytesIO
 from config import GROQ_VISION_MODEL
 import cv2
@@ -5,8 +6,7 @@ import numpy as np
 from PIL import Image
 import torch
 from ultralytics import YOLO
-import os
-from groq import Groq
+from llm import make_client
 import base64
 from transformers import pipeline, AutoTokenizer, AutoModel
 from threading import Thread, Event
@@ -98,8 +98,8 @@ def detect_changed_regions(
 class ObjectDetection:
     def __init__(self):
         self.model = YOLO("yolo26n.pt", verbose=False)
-        self.groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-        self.frame_buffer = []
+        self.groq_client = make_client()
+        self.frame_buffer = deque(maxlen=5)      # latest frames only
 
     
     def model_train(self, dataset : str, model_save_path : str):
@@ -109,26 +109,21 @@ class ObjectDetection:
         results = self.model.predict(source=image_path, conf=0.4, verbose=False)
         return results
     
+    def detect(self, frame):
+        """(boxes, labels) of the objects in a frame, from one model run."""
+        result = self.model.predict(source=frame, conf=0.4, verbose=False)[0]
+        boxes, labels = [], []
+        for b in result.boxes:
+            boxes.append(tuple(map(int, b.xyxy[0])))
+            labels.append(result.names[int(b.cls[0])])
+        return boxes, labels
+
     def get_labels(self, frame):
-        results = self.model.predict(source=frame, conf=0.4, verbose=False)
-        box = results[0].boxes
-        class_label = results[0].names
-        labels = []
-        for b in box:
-            cls_id = int(b.cls[0])
-            label = class_label[cls_id]
-            labels.append(label)
-        return labels
+        return self.detect(frame)[1]
 
     def get_boxes(self, frame):
-        results = self.model.predict(source=frame, conf=0.4, verbose=False)
-        box = results[0].boxes
-        boxes = []
-        for b in box:
-            x1, y1, x2, y2 = map(int, b.xyxy[0])
-            boxes.append((x1, y1, x2, y2))
-        return boxes
-    
+        return self.detect(frame)[0]
+
     def screenshot_infer(self, screenshot, query : str = "extract elements from the image"):
         image = np.array(screenshot)
         elements = self.ocr_infer(image, query=query)
@@ -169,26 +164,35 @@ class ObjectDetection:
         self.set_command = text.lower()
 
     def camera_infer(self, stop_event):
+        """Show the camera with detections until 'q' is pressed or the agent stops.
+
+        Without a working camera the agent keeps running, just without this window.
+        """
         cap = cv2.VideoCapture(0)
-        while not stop_event.is_set():
-            ret, frame = cap.read()
-            if not ret:
-                break
-            box = self.get_boxes(frame)
-            class_label = self.get_labels(frame)
-            self.frame_buffer.append(frame)
+        try:
+            while not stop_event.is_set():
+                ret, frame = cap.read()
+                if not ret:
+                    print("[Camera] No camera image; continuing without it.")
+                    break
+                self.frame_buffer.append(frame.copy())
+                boxes, labels = self.detect(frame)
 
-            for i, (x1, y1, x2, y2) in enumerate(box):
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.putText(frame, class_label[i], (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (36,255,12), 2)
+                for (x1, y1, x2, y2), label in zip(boxes, labels):
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                    cv2.putText(frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (36,255,12), 2)
 
-            cv2.imshow('Camera', frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                stop_event.set()
-                break
-
-        cap.release()
-        cv2.destroyAllWindows()
+                cv2.imshow('Camera', frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    stop_event.set()
+        finally:
+            cap.release()
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass            # OpenCV built without window support
+        while not stop_event.wait(0.5):     # short waits so Ctrl+C works on Windows
+            pass
 
     def ocr_test(self, image_path : str):
         image = cv2.imread(image_path)

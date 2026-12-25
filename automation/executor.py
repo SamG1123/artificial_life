@@ -1,5 +1,6 @@
 from automation import browser_control
 from config import GROQ_TEXT_MODEL
+from llm import parse_json
 from automation.screen_stream import ContinuousScreenStream
 import sys
 import os
@@ -843,10 +844,7 @@ Rules:
                 max_tokens=3000,
                 temperature=0.4,
             )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            plan = json.loads(raw)
+            plan = parse_json(response.choices[0].message.content)
         except Exception as e:
             log.warning("Failed to generate drawing plan: %s", e)
             return

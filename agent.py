@@ -360,15 +360,21 @@ class AgentController:
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
-    def start(self) -> None:
-        """Launch all background threads and perception loops."""
+    def start(self, install_signal_handlers: bool = True) -> None:
+        """Launch all background threads and perception loops.
+
+        Pass install_signal_handlers=False when something else (a web server)
+        handles Ctrl+C and calls stop() itself.
+        """
         if self._started:
             return
         self._started = True
 
         # Register Ctrl-C handler for graceful shutdown
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGBREAK, self._signal_handler)
+        if install_signal_handlers:
+            signal.signal(signal.SIGINT, self._signal_handler)
+            if hasattr(signal, "SIGBREAK"):        # Ctrl+Break exists only on Windows
+                signal.signal(signal.SIGBREAK, self._signal_handler)
 
         # Start user activity monitor
         self.idle_monitor.start()
@@ -488,12 +494,9 @@ class AgentController:
     def status(self) -> dict:
         """Return a quick health snapshot of all subsystems."""
         try:
-            emotion = self.behavior.emotion.dominant_emotion()
+            emotion = self.behavior.emotion.dominant() or "neutral"
         except Exception:
-            try:
-                emotion = self.behavior.emotion.dominant()
-            except Exception:
-                emotion = "neutral"
+            emotion = "neutral"
         base = {
             "running": self._started and not self._stop_event.is_set(),
             "mode": "headless" if self.headless else "desktop",

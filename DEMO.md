@@ -36,7 +36,7 @@ The repository now includes a `demo_server_fastapi.py` which provides a WebSocke
 
 Production notes
 
-- The FastAPI server supports optional API key protection via the `DEMO_API_KEY` environment variable. If set, clients must include the header `x-api-key: <value>` for HTTP requests and include `?api_key=<value>` in the WebSocket URL.
+- The FastAPI server supports optional API key protection via the `DEMO_API_KEY` environment variable. If set, `/chat`, `/messages` and `/status` need the header `x-api-key: <value>`, and the WebSocket URL needs `?api_key=<value>`. In a browser, open `http://localhost:8000/?api_key=<value>`; the page then sends the key itself.
 - To run a production container with API key protection:
 
 ```bash
@@ -62,5 +62,5 @@ docker pull <dockerhub-username>/artificial-life-demo:latest
 
 Notes
 - The demo uses `memory_store/` for persistence; the compose file mounts this directory as a volume so state survives container restarts.
-- Set `GROQ_API_KEY` if your agent requires Groq access; the demo can run headless without it but LLM-backed features will be limited.
-- For production, consider switching the demo server to FastAPI + `uvicorn` and adding TLS, authentication, and rate limiting.
+- Set `GROQ_API_KEY` if your agent requires Groq access; without it the demo still starts, and replies come from the simple built-in fallback.
+- For production, set `DEMO_API_KEY` and add TLS and rate limiting in front of the server.

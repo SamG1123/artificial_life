@@ -27,12 +27,11 @@ optionally share with the user.
 
 import os
 from config import GROQ_TEXT_MODEL
-import json
 import time
 import random
 import threading
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 
 from memory.compressed_storage import save_json, load_json
@@ -67,7 +66,7 @@ class DreamEngine:
         self._store_dir = store_dir
         self._lock = threading.Lock()
 
-        self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self._groq = make_client()
 
         # State
         self._last_dream_time: float = 0.0
@@ -116,6 +115,10 @@ class DreamEngine:
           3) Extracts insights and stores them in semantic memory
           4) Logs the dream in the journal
         """
+        # The cooldown counts attempts, so a failing LLM isn't retried every tick.
+        with self._lock:
+            self._last_dream_time = time.time()
+
         # Gather raw material
         episodes = self._sample_episodes()
         if len(episodes) < 2:
@@ -256,7 +259,7 @@ class DreamEngine:
         """Get the current emotional tone to color the dream."""
         if self.behavior:
             mood = self.behavior.mood.get_mood_label()
-            dominant = self.behavior.emotion.dominant_emotion()
+            dominant = self.behavior.emotion.dominant()
             return f"{mood} (dominant emotion: {dominant or 'neutral'})"
         return "calm"
 
@@ -345,10 +348,7 @@ Rules:
                 max_tokens=400,
                 temperature=0.9,  # high temperature for creativity
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            return json.loads(raw)
+            return parse_json(resp.choices[0].message.content)
         except Exception as e:
             print(f"[DreamEngine] Dream generation failed: {e}")
             return None

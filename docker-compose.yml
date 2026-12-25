@@ -9,6 +9,7 @@ services:
       - "8000:8000"
     environment:
       - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - DEMO_API_KEY=${DEMO_API_KEY:-}
     volumes:
       - ./memory_store:/app/memory_store
     restart: unless-stopped
@@ -20,6 +21,7 @@ services:
       - "8001:8000"
     environment:
       - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - DEMO_API_KEY=${DEMO_API_KEY:-}
     volumes:
       - ./memory_store:/app/memory_store
     restart: unless-stopped

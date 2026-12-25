@@ -19,3 +19,7 @@ __pycache__/
 *.log
 node_modules/
 .DS_Store
+
+# Secrets
+.env
+.env.*

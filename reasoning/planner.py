@@ -31,7 +31,6 @@ Plan schema::
 
 import heapq
 import json
-import os
 import threading
 import time
 import uuid
@@ -40,7 +39,7 @@ from pathlib import Path
 from config import GROQ_FAST_MODEL
 from typing import Any
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -259,7 +258,7 @@ class TaskScheduler:
     """
 
     def __init__(self, persist_path: Path | str | None = None):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()       # cancel() saves while holding it
         self._heap: list[tuple[float, int, int, str]] = []
         self._tasks: dict[str, ScheduledTask] = {}
         self._seq = 0
@@ -312,12 +311,14 @@ class TaskScheduler:
         tasks = self.list_tasks()
         return tasks[0] if tasks else None
 
-    def pop_due(self, now_ts: float | None = None) -> list[ScheduledTask]:
+    def pop_due(self, now_ts: float | None = None,
+                limit: int | None = None) -> list[ScheduledTask]:
+        """Remove and return due tasks, at most *limit*; the rest stay queued."""
         now_ts = now_ts or time.time()
         due: list[ScheduledTask] = []
 
         with self._lock:
-            while self._heap:
+            while self._heap and (limit is None or len(due) < limit):
                 run_at, _neg_prio, _seq, task_id = self._heap[0]
                 if run_at > now_ts:
                     break
@@ -665,7 +666,7 @@ class Planner:
 
     def __init__(self, model: str = GROQ_FAST_MODEL,
                  store_dir: str = "memory_store"):
-        self._client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self._client = make_client()
         self._model = model
 
         # Template bank for zero-LLM-call plans
@@ -741,8 +742,9 @@ class Planner:
             recurrence_seconds=recurrence_seconds,
         )
 
-    def pop_due_scheduled_tasks(self, now_ts: float | None = None) -> list[ScheduledTask]:
-        return self.scheduler.pop_due(now_ts)
+    def pop_due_scheduled_tasks(self, now_ts: float | None = None,
+                                limit: int | None = None) -> list[ScheduledTask]:
+        return self.scheduler.pop_due(now_ts, limit)
 
     def list_scheduled_tasks(self) -> list[ScheduledTask]:
         return self.scheduler.list_tasks()
@@ -836,11 +838,7 @@ class Planner:
                 max_tokens=500,
                 temperature=0.2,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-
-            raw_steps: list[dict] = json.loads(raw)
+            raw_steps: list[dict] = parse_json(resp.choices[0].message.content)
             steps = [
                 Step(i, s.get("action", "done"),
                      s.get("target", ""))
@@ -877,11 +875,7 @@ class Planner:
                 max_tokens=800,
                 temperature=0.2,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-
-            tree_data = json.loads(raw)
+            tree_data = parse_json(resp.choices[0].message.content)
             root = self._parse_tree_node(tree_data)
             plan = Plan(goal)
             plan.set_task_tree([root])
@@ -933,11 +927,7 @@ class Planner:
                 max_tokens=400,
                 temperature=0.3,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-
-            new_steps: list[dict] = json.loads(raw)
+            new_steps: list[dict] = parse_json(resp.choices[0].message.content)
         except Exception as e:
             print(f"[Planner] Subtask repair failed: {e}")
             return False

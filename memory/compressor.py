@@ -24,11 +24,10 @@ Usage:
 
 import os
 from config import GROQ_FAST_MODEL
-import json
 import time
 from threading import Lock
 
-from groq import Groq
+from llm import make_client, parse_json
 from dotenv import load_dotenv
 
 from .compressed_storage import save_json, load_json, migrate_if_needed
@@ -53,7 +52,7 @@ class MemoryCompressor:
         self._state_file = os.path.join(store_dir, "compressor_state.json")
         self._state = self._load_state()
 
-        self._groq = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self._groq = make_client()
 
         # Minimum batch sizes before compressing
         self.MIN_EVENTS_BATCH = 20
@@ -118,7 +117,7 @@ Output ONLY the compressed summary, nothing else."""
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=150, temperature=0.3,
             )
-            return resp.choices[0].message.content.strip()
+            return (resp.choices[0].message.content or "").strip() or None
         except Exception as e:
             print(f"[Compressor] Conversation compression failed: {e}")
             return None
@@ -170,10 +169,7 @@ Rules:
                 ],
                 max_tokens=300, temperature=0.3,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
         except Exception as e:
             print(f"[Compressor] LLM event compression failed: {e}")
             return {"processed": len(new_events), "insights": 0}
@@ -256,10 +252,7 @@ Rules:
                 ],
                 max_tokens=300, temperature=0.3,
             )
-            raw = resp.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            result = json.loads(raw)
+            result = parse_json(resp.choices[0].message.content)
         except Exception as e:
             print(f"[Compressor] LLM episode compression failed: {e}")
             return {"processed": new_count, "insights": 0}

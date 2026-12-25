@@ -1,14 +1,13 @@
-from groq import Groq
+from llm import make_client, parse_json, strip_fences
 from config import GROQ_TEXT_MODEL, GROQ_VISION_MODEL
 from dotenv import load_dotenv
 import os
-import json
 
 load_dotenv()
 
 class ReasoningModel:
     def __init__(self):
-        self.groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+        self.groq_client = make_client()
 
     def _build_system_prompt(self, goal: str, elements: list) -> str:
         element_list = "\n".join(
@@ -88,15 +87,11 @@ VISIBLE ELEMENTS:
             max_tokens=300,
             temperature=0.2
         )
-        raw = response.choices[0].message.content.strip()
-        
-        # Parse JSON from response, handling potential markdown wrapping
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        
+        raw = strip_fences(response.choices[0].message.content)
+
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            return parse_json(raw)
+        except ValueError:
             print(f"[ReasoningModel] Failed to parse response: {raw}")
             return {"action": "done"}
 
@@ -213,28 +208,16 @@ OCR-detected text on screen (with pixel coordinates):
                 max_tokens=400,
                 temperature=0.2,
             )
-            raw = response.choices[0].message.content.strip()
+            raw = strip_fences(response.choices[0].message.content)
         except Exception as e:
             print(f"[ReasoningModel] Vision model error: {e}")
             print("[ReasoningModel] Falling back to text-only model...")
             return self.query_model(goal, elements, user_context)
 
-        # Parse JSON
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-
-        # Try to extract JSON from response (vision models sometimes add commentary)
+        # Vision models sometimes add commentary around the JSON; parse_json copes.
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            # Try to find JSON object in the text
-            import re
-            match = re.search(r'\{[^{}]+\}', raw)
-            if match:
-                try:
-                    return json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
+            return parse_json(raw)
+        except ValueError:
             print(f"[ReasoningModel] Failed to parse vision response: {raw}")
             # Fall back to text model
             return self.query_model(goal, elements, user_context)
